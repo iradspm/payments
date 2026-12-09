@@ -270,10 +270,14 @@ def resolve_reference(reference_name):
 @frappe.whitelist()
 @api_response(GatewayAccountResponse)
 def resolve_gateway_account(company, gateway=None):
+	# an explicitly named gateway is still scoped to the reference's company -
+	# another company's account would settle the payment into the wrong ledger
+	filters = {"company": company, "payment_channel": "Phone"}
 	if gateway:
-		filters = {"parent": str(gateway).strip(), "payment_channel": "Phone"}
-	else:
-		filters = {"company": company, "payment_channel": "Phone"}
+		gateway = str(gateway).strip()
+		if not frappe.db.exists("Payment Gateway", gateway):
+			frappe.throw(_("Payment gateway {0} does not exist").format(frappe.bold(gateway)))
+		filters["parent"] = gateway
 
 	rows = frappe.get_all(
 		"Payment Gateway Account", filters=filters, fields=["parent", "payment_account", "is_default"]
@@ -281,7 +285,9 @@ def resolve_gateway_account(company, gateway=None):
 	if not rows:
 		if gateway:
 			frappe.throw(
-				_("Gateway {0} has no Phone payment account configured").format(frappe.bold(gateway))
+				_("Gateway {0} has no Phone payment account configured for {1}").format(
+					frappe.bold(gateway), frappe.bold(company)
+				)
 			)
 		frappe.throw(
 			_("No Phone payment gateway is configured for {0}. Save its settings first.").format(
