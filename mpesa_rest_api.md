@@ -46,6 +46,31 @@ Content-Type: application/json
 
 `POST /api/method/payments.api.initiate_payment`
 
+```bash
+curl -X POST http://localhost:8001/api/method/payments.api.initiate_payment \
+  -H "Authorization: token <api_key>:<api_secret>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "reference_name": "ACC-SINV-2026-00002",
+    "phone_number": "0712345678"
+  }'
+```
+
+With an explicit amount and gateway (only needed when a company has several
+Phone gateways):
+
+```bash
+curl -X POST http://localhost:8001/api/method/payments.api.initiate_payment \
+  -H "Authorization: token <api_key>:<api_secret>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "reference_name": "ACC-SINV-2026-00002",
+    "phone_number": "0712345678",
+    "amount": 500,
+    "gateway": "Mpesa-ChapChap Mpesa"
+  }'
+```
+
 ```json
 {
   "reference_name": "ACC-SINV-2026-00002",
@@ -102,9 +127,19 @@ The rule (`sanitize_mobile_number`): `"254" + number.lstrip("0")`. Verified:
 
 `GET /api/method/payments.api.payment_status?payment_request=ACC-PRQ-2026-00003`
 
+```bash
+curl "http://localhost:8001/api/method/payments.api.payment_status?payment_request=ACC-PRQ-2026-00003" \
+  -H "Authorization: token <api_key>:<api_secret>"
+```
+
 or by reference (finds the latest payment for that document):
 
 `GET /api/method/payments.api.payment_status?reference_name=ACC-SINV-2026-00002`
+
+```bash
+curl "http://localhost:8001/api/method/payments.api.payment_status?reference_name=ACC-SINV-2026-00002" \
+  -H "Authorization: token <api_key>:<api_secret>"
+```
 
 | Parameter | Notes |
 |---|---|
@@ -133,8 +168,40 @@ PIN, callback settled). `Cancelled` if cancelled. `mpesa_receipt_number` is
 filled once settled (for POS Invoice references it lands on the invoice).
 
 The customer does **not** call anything — after they approve the prompt, Daraja
-calls back the site (`verify_transaction`), which marks the Payment Request
-`Paid` automatically. Poll until `Paid` (or your own timeout).
+calls back the site (`payments.callback.mpesa_stk_callback`), which logs the
+callback and settles the Payment Request to `Paid` automatically. Poll until
+`Paid` (or your own timeout).
+
+---
+
+## 3. Callback URLs (Mpesa Settings)
+
+Daraja posts payment results back to the site. Each **Mpesa Settings** record
+pins the public base URL its callbacks live on, under **Callback URLs**:
+
+| Field | Used for |
+|---|---|
+| `STK Callback Base URL` | STK payment results → `payments.callback.mpesa_stk_callback` |
+| `Balance Callback Base URL` | Account balance results → `payments.callback.mpesa_balance_callback` |
+
+When empty, the site's request-derived address is used. For local/dev sites
+that Daraja cannot reach, set the base URL to a public tunnel, e.g.:
+
+```
+https://<your-tunnel>.ngrok-free.app
+```
+
+The receivers (`payments/callback.py`) are guest-callable (Daraja cannot
+authenticate), validate a per-request callback token, and write every callback
+to an **Mpesa Callback Log** — tied to the company of the Mpesa Settings that
+started the request — before handing it to the settlement logic. The log keeps
+the raw payload, result code/description, and a status
+(`Received` → `Processed` / `Failed` / `Rejected`).
+
+Verified live 2026-12-09 through an ngrok tunnel: a real Daraja sandbox STK
+push accepted the tunnel callback URL, and a Daraja-shaped callback delivered
+through it authenticated, logged (company `ChapChap`), and settled the Payment
+Request to `Paid`.
 
 ---
 
@@ -151,7 +218,8 @@ initiate_payment(reference_name, phone_number)
   → generate_stk_push() → Daraja /mpesa/stkpush/v1/processrequest
   → Integration Request created (named after CheckoutRequestID)
 Customer enters PIN on phone
-  → Daraja POSTs stkCallback → verify_transaction()
+  → Daraja POSTs stkCallback → payments.callback.mpesa_stk_callback
+      logs the callback (Mpesa Callback Log, tied to the company)
       validates the callback token, guards against replay
       ResultCode 0 → Payment Request on_payment_authorized("Completed") → Paid
       writes mpesa_receipt_number, updates the POS screen in realtime

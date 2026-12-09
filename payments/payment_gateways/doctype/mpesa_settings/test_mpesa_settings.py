@@ -12,6 +12,7 @@ from erpnext.accounts.doctype.pos_opening_entry.test_pos_opening_entry import cr
 from erpnext.accounts.doctype.pos_profile.test_pos_profile import make_pos_profile
 from frappe.utils import set_request
 
+from payments.callback import mpesa_balance_callback, mpesa_stk_callback
 from payments.payment_gateways.doctype.mpesa_settings.mpesa_settings import (
 	create_mode_of_payment,
 	generate_stk_push,
@@ -57,6 +58,7 @@ class TestMpesaSettings(PaymentsTestSuite):
 		# the invoice type is restored, else pos settings fails to validate for sales invoice
 		frappe.db.delete("POS Field", {"parent": "POS Settings", "fieldname": "request_for_payment"})
 		frappe.db.sql("delete from `tabIntegration Request` where integration_request_service = 'Mpesa'")
+		frappe.db.sql("delete from `tabMpesa Callback Log`")
 
 	def test_creation_of_payment_gateway(self, mock_stk_push, mock_get_account_balance):
 		mode_of_payment = create_mode_of_payment("Mpesa-_Test", payment_type="Phone")
@@ -79,9 +81,11 @@ class TestMpesaSettings(PaymentsTestSuite):
 
 		stk_push_kwargs = mock_connector.return_value.stk_push.call_args.kwargs
 		callback_url = urlparse(stk_push_kwargs["callback_url"])
+		# hostname excludes the dev-server port that get_url appends
+		self.assertEqual(callback_url.hostname, "pos.example.com")
 		self.assertEqual(
 			callback_url.path,
-			"/api/method/payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.verify_transaction",
+			"/api/method/payments.callback.mpesa_stk_callback",
 		)
 		token = parse_qs(callback_url.query)["token"][0]
 
@@ -93,6 +97,82 @@ class TestMpesaSettings(PaymentsTestSuite):
 		callback_response["Body"]["stkCallback"]["ResultCode"] = 1032
 		verify_callback(callback_response, token)
 		self.assertEqual(frappe.db.get_value("Integration Request", checkout_id, "status"), "Failed")
+
+	@patch("payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.MpesaConnector")
+	def test_stk_callback_url_uses_configured_base(
+		self, mock_connector, mock_stk_push, mock_get_account_balance
+	):
+		# run the real stk push so the callback url sent to mpesa is checked
+		mock_stk_push.side_effect = generate_stk_push
+		mock_connector.return_value.stk_push.side_effect = (
+			lambda **kwargs: get_payment_request_response_payload(kwargs["amount"])
+		)
+
+		# the configured base url wins over the request's site address
+		frappe.db.set_value(
+			"Mpesa Settings", "Payment", "stk_callback_base_url", "https://mpesa.example.com/"
+		)
+		set_request(method="POST", base_url="https://pos.example.com")
+		frappe.get_doc("Mpesa Settings", "Payment").request_for_payment(
+			payment_gateway="Mpesa-Payment", sender="0712345678", request_amount=100
+		)
+
+		stk_push_kwargs = mock_connector.return_value.stk_push.call_args.kwargs
+		callback_url = urlparse(stk_push_kwargs["callback_url"])
+		# the trailing slash on the configured value must not double up
+		self.assertEqual(
+			callback_url.netloc + callback_url.path,
+			"mpesa.example.com/api/method/payments.callback.mpesa_stk_callback",
+		)
+
+	@patch("payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.MpesaConnector")
+	def test_stk_callback_receiver_logs_and_ties_to_company(
+		self, mock_connector, mock_stk_push, mock_get_account_balance
+	):
+		# run the real stk push so a callback token is recorded for the request
+		mock_stk_push.side_effect = generate_stk_push
+		mock_connector.return_value.stk_push.side_effect = (
+			lambda **kwargs: get_payment_request_response_payload(kwargs["amount"])
+		)
+		set_request(method="POST", base_url="https://pos.example.com")
+		frappe.get_doc("Mpesa Settings", "Payment").request_for_payment(
+			payment_gateway="Mpesa-Payment", sender="0712345678", request_amount=100
+		)
+
+		callback_url = urlparse(
+			mock_connector.return_value.stk_push.call_args.kwargs["callback_url"]
+		)
+		token = parse_qs(callback_url.query)["token"][0]
+		checkout_id = frappe.get_last_doc(
+			"Integration Request", {"integration_request_service": "Mpesa"}
+		).name
+		callback_response = get_payment_callback_payload(CheckoutRequestID=checkout_id)
+		callback_response["Body"]["stkCallback"]["ResultCode"] = 1032
+
+		# the receiver logs the callback, ties it to the settings' company, and settles it
+		result = verify_callback(callback_response, token, mpesa_stk_callback)
+		self.assertTrue(result["received"])
+		self.assertEqual(result["processing"], "Processed")
+		self.assertEqual(frappe.db.get_value("Integration Request", checkout_id, "status"), "Failed")
+
+		log = frappe.get_doc("Mpesa Callback Log", result["callback_log"])
+		self.assertEqual(log.callback_type, "STK Payment")
+		self.assertEqual(log.company, "Wind Power LLC")
+		self.assertEqual(log.mpesa_settings, "Payment")
+		self.assertEqual(log.transaction_id, checkout_id)
+		self.assertEqual(log.status, "Processed")
+		self.assertIn(checkout_id, log.raw_payload)
+
+		# a forged callback is logged as rejected and changes nothing
+		forged = verify_callback(
+			get_payment_callback_payload(CheckoutRequestID=checkout_id), "wrong-token", mpesa_stk_callback
+		)
+		self.assertEqual(forged["processing"], "Rejected")
+		rejected = frappe.get_doc("Mpesa Callback Log", forged["callback_log"])
+		self.assertEqual(rejected.status, "Rejected")
+		self.assertEqual(
+			frappe.db.get_value("Integration Request", checkout_id, "status"), "Failed"
+		)
 
 	@patch("payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.MpesaConnector")
 	def test_balance_callback_url_carries_token(
@@ -110,9 +190,11 @@ class TestMpesaSettings(PaymentsTestSuite):
 		balance_args = mock_connector.return_value.get_balance.call_args.args
 		self.assertEqual(balance_args[5], balance_args[6])
 		callback_url = urlparse(balance_args[5])
+		# hostname excludes the dev-server port that get_url appends
+		self.assertEqual(callback_url.hostname, "pos.example.com")
 		self.assertEqual(
 			callback_url.path,
-			"/api/method/payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.process_balance_info",
+			"/api/method/payments.callback.mpesa_balance_callback",
 		)
 		token = parse_qs(callback_url.query)["token"][0]
 
@@ -121,6 +203,28 @@ class TestMpesaSettings(PaymentsTestSuite):
 		self.assertEqual(
 			frappe.db.get_value("Integration Request", "AG_20200927_00007cdb1f9fb6494315", "status"),
 			"Completed",
+		)
+
+	@patch("payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.MpesaConnector")
+	def test_balance_callback_url_uses_configured_base(
+		self, mock_connector, mock_stk_push, mock_get_account_balance
+	):
+		# run the real account balance request so the callback url sent to mpesa is checked
+		mock_get_account_balance.side_effect = get_account_balance
+		mock_connector.return_value.get_balance.return_value = get_test_account_balance_response()
+
+		# the configured base url wins over the request's site address
+		frappe.db.set_value(
+			"Mpesa Settings", "_Account Balance", "balance_callback_base_url", "https://balance.example.com"
+		)
+		set_request(method="POST", base_url="https://pos.example.com")
+		frappe.get_doc("Mpesa Settings", "_Account Balance").get_account_balance_info()
+
+		balance_args = mock_connector.return_value.get_balance.call_args.args
+		callback_url = urlparse(balance_args[5])
+		self.assertEqual(
+			callback_url.netloc + callback_url.path,
+			"balance.example.com/api/method/payments.callback.mpesa_balance_callback",
 		)
 
 	def test_processing_of_account_balance(self, mock_stk_push, mock_get_account_balance):
@@ -434,7 +538,7 @@ def verify_callback(callback_response, token, handler=verify_transaction):
 	"""Call the callback handler as if the request came to the callback url with the token."""
 	set_request(method="POST", query_string={"token": token} if token else None)
 	try:
-		handler(**callback_response)
+		return handler(**callback_response)
 	finally:
 		del frappe.local.request
 

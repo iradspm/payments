@@ -18,6 +18,9 @@
   "business_shortcode",
   "online_passkey",
   "security_credential",
+  "callback_section",
+  "stk_callback_base_url",
+  "balance_callback_base_url",
   "get_account_balance",
   "account_balance"
  ],
@@ -110,6 +113,23 @@
    "fieldtype": "Float",
    "label": "Transaction Limit",
    "non_negative": 1
+  },
+  {
+   "fieldname": "callback_section",
+   "fieldtype": "Section Break",
+   "label": "Callback URLs"
+  },
+  {
+   "description": "Base URL Daraja calls back on for STK payment results, e.g. https://pos.example.com. Defaults to the site address when empty.",
+   "fieldname": "stk_callback_base_url",
+   "fieldtype": "Data",
+   "label": "STK Callback Base URL"
+  },
+  {
+   "description": "Base URL Daraja calls back on for account balance results. Defaults to the site address when empty.",
+   "fieldname": "balance_callback_base_url",
+   "fieldtype": "Data",
+   "label": "Balance Callback Base URL"
   }
  ],
  "link_display_mode": "Search",

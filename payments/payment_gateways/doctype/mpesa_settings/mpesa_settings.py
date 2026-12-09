@@ -139,17 +139,24 @@ class MpesaSettings(Document):
 			frappe.throw(_(response.errorMessage), title=_("Transaction Error"))
 
 
+def get_callback_base_url(settings_doc, configured_url):
+	"""Callback URLs must be reachable by Daraja - when the site is only reachable
+	internally (or sits behind a proxy), the request-derived address is rejected,
+	so each settings can pin the public base URL its callbacks live on."""
+	return (configured_url or "").strip().rstrip("/") or get_request_site_address(True)
+
+
 def generate_stk_push(**kwargs):
 	"""Generate stk push by making a API call to the stk push API."""
 	args = frappe._dict(kwargs)
 	try:
+		mpesa_settings = frappe.get_doc("Mpesa Settings", args.payment_gateway[6:])
 		callback_url = (
-			get_request_site_address(True)
-			+ "/api/method/payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.verify_transaction"
+			get_callback_base_url(mpesa_settings, mpesa_settings.stk_callback_base_url)
+			+ "/api/method/payments.callback.mpesa_stk_callback"
 			+ f"?token={args.callback_token}"
 		)
 
-		mpesa_settings = frappe.get_doc("Mpesa Settings", args.payment_gateway[6:])
 		env = "production" if not mpesa_settings.sandbox else "sandbox"
 		# for sandbox, business shortcode is same as till number
 		business_shortcode = (
@@ -302,8 +309,8 @@ def get_account_balance(request_payload, callback_token):
 		)
 
 		callback_url = (
-			get_request_site_address(True)
-			+ "/api/method/payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.process_balance_info"
+			get_callback_base_url(mpesa_settings, mpesa_settings.balance_callback_base_url)
+			+ "/api/method/payments.callback.mpesa_balance_callback"
 			+ f"?token={callback_token}"
 		)
 
