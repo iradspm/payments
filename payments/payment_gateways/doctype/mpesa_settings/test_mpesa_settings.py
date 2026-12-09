@@ -53,12 +53,19 @@ class TestMpesaSettings(PaymentsTestSuite):
 		super().tearDown()
 		for x in frappe.db.get_all("POS Opening Entry"):
 			frappe.get_doc("POS Opening Entry", x.name).cancel().delete()
-		frappe.db.sql("delete from `tabMpesa Settings`")
+		frappe.db.sql("delete from `tabIntegration Request` where integration_request_service = 'Mpesa'")
+		frappe.db.sql("delete from `tabMpesa Callback Log`")
+		# delete only this module's settings - a blanket wipe would orphan the site's
+		# real gateways, whose account rows then hijack gateway resolution
+		for name in ("_Test", "_Account Balance", "Payment", "Express"):
+			if frappe.db.exists("Mpesa Settings", name):
+				frappe.delete_doc("Mpesa Settings", name, ignore_permissions=True)
+			gateway = f"Mpesa-{name}"
+			frappe.db.delete("Payment Gateway Account", {"parent": gateway})
+			frappe.db.delete("Payment Gateway", gateway)
 		# mpesa settings adds this pos invoice only field to pos settings, so remove it before
 		# the invoice type is restored, else pos settings fails to validate for sales invoice
 		frappe.db.delete("POS Field", {"parent": "POS Settings", "fieldname": "request_for_payment"})
-		frappe.db.sql("delete from `tabIntegration Request` where integration_request_service = 'Mpesa'")
-		frappe.db.sql("delete from `tabMpesa Callback Log`")
 
 	def test_creation_of_payment_gateway(self, mock_stk_push, mock_get_account_balance):
 		mode_of_payment = create_mode_of_payment("Mpesa-_Test", payment_type="Phone")

@@ -76,6 +76,14 @@ class MpesaSettings(Document):
 
 		frappe.db.commit()  # nosemgrep
 
+	def on_trash(self):
+		# the gateway and its account rows are derived from this settings doc - leaving them
+		# behind orphans a Payment Gateway Account row that keeps hijacking the company's
+		# default gateway resolution long after the settings are gone
+		gateway = "Mpesa-" + self.payment_gateway_name
+		frappe.db.delete("Payment Gateway Account", {"parent": gateway})
+		frappe.db.delete("Payment Gateway", gateway)
+
 	def request_for_payment(self, **kwargs):
 		args = frappe._dict(kwargs)
 		request_amounts = self.split_request_amount_according_to_transaction_limit(args)
