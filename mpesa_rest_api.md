@@ -6,14 +6,38 @@ phone number — the endpoint resolves the company's gateway, creates the
 Payment Request, and submits it, which fires the STK push automatically.
 
 Implemented in `payments/api.py`. Verified live on `payments-local` (2026-12-09):
-initiate → STK dispatch → status polling → idempotent re-call → validation errors.
+create_invoice → initiate → STK dispatch → status polling → idempotent re-call
+→ gateway-failure cleanup → validation errors.
 
-Two endpoints:
+Three endpoints:
 
 | Endpoint | Method | Purpose |
 |---|---|---|
+| `/api/method/payments.api.create_invoice` | POST | Create + submit an invoice for a company (test helper) |
 | `/api/method/payments.api.initiate_payment` | POST | Start a payment — sends the STK prompt |
 | `/api/method/payments.api.payment_status` | GET/POST | Poll the payment status |
+
+### Full test loop in three calls
+
+```bash
+# 1. create a payable invoice for the company (customer/service auto-provisioned)
+curl -X POST http://localhost:8001/api/method/payments.api.create_invoice \
+  -H "Authorization: token <api_key>:<api_secret>" \
+  -H "Content-Type: application/json" \
+  -d '{"company": "ChapChap", "amount": 250}'
+# → {"message": {"invoice": "ACC-SINV-2026-00004", ..., "status": "Unpaid"}}
+
+# 2. push the STK prompt for it
+curl -X POST http://localhost:8001/api/method/payments.api.initiate_payment \
+  -H "Authorization: token <api_key>:<api_secret>" \
+  -H "Content-Type: application/json" \
+  -d '{"reference_name": "ACC-SINV-2026-00004", "phone_number": "0712345678"}'
+# → {"message": {"success": true, "payment_request": "ACC-PRQ-2026-00047", "status": "Requested", ...}}
+
+# 3. poll until Paid (the customer approving the prompt settles it via callback)
+curl "http://localhost:8001/api/method/payments.api.payment_status?reference_name=ACC-SINV-2026-00004" \
+  -H "Authorization: token <api_key>:<api_secret>"
+```
 
 ---
 
@@ -24,7 +48,8 @@ Two endpoints:
    See `mpesa_payment_flow.md` §2.
 2. **A reference document** exists — the order/invoice being paid for.
    Supported: `Sales Order`, `Sales Invoice`, `POS Invoice`. The endpoint
-   finds the doctype automatically from the name.
+   finds the doctype automatically from the name. For testing,
+   `create_invoice` (§1) provisions one per call.
 3. **An authenticated user** with permission to create/submit Payment Requests
    (standard Frappe permissions apply — e.g. Accounts role). Not a guest endpoint.
 
@@ -42,7 +67,59 @@ Content-Type: application/json
 
 ---
 
-## 1. Initiate a payment
+## 1. Create an invoice for a company
+
+`POST /api/method/payments.api.create_invoice`
+
+Creates and submits a Sales Invoice so the pay loop can be exercised end to
+end without desk access. The customer and the billed service are provisioned
+on first use, so a bare company name is enough.
+
+```bash
+curl -X POST http://localhost:8001/api/method/payments.api.create_invoice \
+  -H "Authorization: token <api_key>:<api_secret>" \
+  -H "Content-Type: application/json" \
+  -d '{"company": "ChapChap", "amount": 250}'
+```
+
+With an explicit customer (existing or new — created if it does not exist):
+
+```bash
+curl -X POST http://localhost:8001/api/method/payments.api.create_invoice \
+  -H "Authorization: token <api_key>:<api_secret>" \
+  -H "Content-Type: application/json" \
+  -d '{"company": "ChapChap", "customer": "Prestiga-Biz", "amount": 750}'
+```
+
+| Parameter | Required | Notes |
+|---|---|---|
+| `company` | yes | Must exist. Its Mpesa Settings must be saved first (see prerequisites). |
+| `customer` | no | Defaults to `M-Pesa Test Customer`; created if missing. |
+| `amount` | no | Defaults to 100. Must be > 0. |
+
+Response:
+
+```json
+{
+  "message": {
+    "invoice": "ACC-SINV-2026-00004",
+    "company": "ChapChap",
+    "customer": "M-Pesa Test Customer",
+    "amount": 250.0,
+    "currency": "KES",
+    "status": "Unpaid"
+  }
+}
+```
+
+The returned `invoice` name feeds straight into `initiate_payment` as
+`reference_name`. The company's default income account is used for the line;
+companies without a chart of accounts get a `Sales` income account created
+under their Income root.
+
+---
+
+## 2. Initiate a payment
 
 `POST /api/method/payments.api.initiate_payment`
 
@@ -109,7 +186,8 @@ Response:
   existing open/settled Payment Request (`reused_existing: true`) instead of
   stacking a duplicate or double-pushing.
 - If Daraja rejects the request (bad number, config problem), the call fails
-  with the exact gateway error message.
+  with the exact gateway error message and no draft Payment Request is left
+  behind — retries start clean.
 
 ### ⚠️ Phone number format
 
@@ -123,7 +201,7 @@ The rule (`sanitize_mobile_number`): `"254" + number.lstrip("0")`. Verified:
 
 ---
 
-## 2. Poll the payment status
+## 3. Poll the payment status
 
 `GET /api/method/payments.api.payment_status?payment_request=ACC-PRQ-2026-00003`
 
@@ -174,7 +252,7 @@ callback and settles the Payment Request to `Paid` automatically. Poll until
 
 ---
 
-## 3. Callback URLs (Mpesa Settings)
+## 4. Callback URLs (Mpesa Settings)
 
 Daraja posts payment results back to the site. Each **Mpesa Settings** record
 pins the public base URL its callbacks live on, under **Callback URLs**:
@@ -208,6 +286,11 @@ Request to `Paid`.
 ## What happens under the hood (for context)
 
 ```
+create_invoice(company, customer?, amount?)
+  → provisions customer + test service on first use
+  → creates + submits a Sales Invoice for the company
+  → returns the invoice name for initiate_payment
+
 initiate_payment(reference_name, phone_number)
   → auto-detect reference doctype, read company/customer/currency/grand_total
   → resolve the company's Phone-channel Payment Gateway Account
