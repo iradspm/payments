@@ -30,6 +30,10 @@ class TestMpesaSettings(PaymentsTestSuite):
 		self.enterContext(self.change_settings("Global Defaults", {"default_company": "Wind Power LLC"}))
 		self.enterContext(self.change_settings("POS Settings", {"invoice_type": "POS Invoice"}))
 
+		# make_pos_profile() blanket-deletes every POS Profile and POS Payment Method row,
+		# so snapshot the site's real profiles first and restore them in tearDown
+		self._backup_pos_profiles()
+
 		# create payment gateway in setup
 		create_mpesa_settings(payment_gateway_name="_Test")
 		create_mpesa_settings(payment_gateway_name="_Account Balance")
@@ -49,6 +53,33 @@ class TestMpesaSettings(PaymentsTestSuite):
 			write_off_cost_center="Main - WP",
 		)
 
+	def _backup_pos_profiles(self):
+		# make_pos_profile() blanket-deletes every POS Profile and POS Payment Method row, so
+		# snapshot the site's real ones as raw rows and re-insert them in tearDown. Raw rows,
+		# not documents: re-inserting through the ORM re-runs ERPNext's payment-method
+		# validation, which rejects the backed-up state. get_all(fields=["*"]) omits the
+		# doctype key get_doc needs, so stamp it here.
+		self._pos_profile_backup = {
+			doctype: [
+				{"doctype": doctype, **row}
+				for row in frappe.db.get_all(doctype, fields=["*"], order_by="creation")
+			]
+			for doctype in ("POS Profile", "POS Payment Method")
+		}
+
+	def _restore_pos_profiles(self):
+		backup = getattr(self, "_pos_profile_backup", None)
+		if not backup:
+			return
+		frappe.db.delete("POS Payment Method")
+		frappe.db.delete("POS Profile")
+		for doctype in ("POS Profile", "POS Payment Method"):
+			for row in backup[doctype]:
+				# db_insert writes the row as-is, skipping the ORM validation that
+				# re-inserting a real profile would otherwise trip
+				frappe.get_doc(row).db_insert(ignore_if_duplicate=True)
+		frappe.db.commit()
+
 	def tearDown(self):
 		super().tearDown()
 		for x in frappe.db.get_all("POS Opening Entry"):
@@ -66,6 +97,8 @@ class TestMpesaSettings(PaymentsTestSuite):
 		# mpesa settings adds this pos invoice only field to pos settings, so remove it before
 		# the invoice type is restored, else pos settings fails to validate for sales invoice
 		frappe.db.delete("POS Field", {"parent": "POS Settings", "fieldname": "request_for_payment"})
+		# put back the site's real POS Profiles that make_pos_profile() blanket-deleted
+		self._restore_pos_profiles()
 
 	def test_creation_of_payment_gateway(self, mock_stk_push, mock_get_account_balance):
 		mode_of_payment = create_mode_of_payment("Mpesa-_Test", payment_type="Phone")

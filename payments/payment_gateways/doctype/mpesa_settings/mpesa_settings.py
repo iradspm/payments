@@ -440,7 +440,28 @@ def create_mode_of_payment(gateway, payment_type="General", company=None):
 
 		return mode_of_payment
 	elif mode_of_payment:
-		return frappe.get_doc("Mode of Payment", mode_of_payment)
+		mode_of_payment = frappe.get_doc("Mode of Payment", mode_of_payment)
+		# the mode of payment is shared by every company on this gateway, so a company
+		# change (or a first save for a new company) must add this company's account row -
+		# ERPNext rejects the POS Profile without one
+		if payment_gateway_account:
+			existing = next(
+				(row for row in mode_of_payment.accounts if row.company == company), None
+			)
+			if not existing:
+				mode_of_payment.append(
+					"accounts",
+					{
+						"doctype": "Mode of Payment Account",
+						"company": company,
+						"default_account": payment_gateway_account,
+					},
+				)
+				mode_of_payment.save(ignore_permissions=True)
+			elif existing.default_account != payment_gateway_account:
+				existing.default_account = payment_gateway_account
+				mode_of_payment.save(ignore_permissions=True)
+		return mode_of_payment
 
 
 def ensure_pos_profile_for_company(company, mode_of_payment):
