@@ -7,9 +7,11 @@ from urllib.parse import parse_qs, urlparse
 
 import frappe
 from erpnext.accounts.doctype.payment_entry.test_payment_entry import create_customer
+from erpnext.accounts.doctype.payment_request.payment_request import make_payment_request
 from erpnext.accounts.doctype.pos_invoice.test_pos_invoice import create_pos_invoice
 from erpnext.accounts.doctype.pos_opening_entry.test_pos_opening_entry import create_opening_entry
 from erpnext.accounts.doctype.pos_profile.test_pos_profile import make_pos_profile
+from erpnext.accounts.doctype.sales_invoice.test_sales_invoice import create_sales_invoice
 from frappe.utils import set_request
 
 from payments.callback import mpesa_balance_callback, mpesa_stk_callback
@@ -179,9 +181,7 @@ class TestMpesaSettings(PaymentsTestSuite):
 			payment_gateway="Mpesa-Payment", sender="0712345678", request_amount=100
 		)
 
-		callback_url = urlparse(
-			mock_connector.return_value.stk_push.call_args.kwargs["callback_url"]
-		)
+		callback_url = urlparse(mock_connector.return_value.stk_push.call_args.kwargs["callback_url"])
 		token = parse_qs(callback_url.query)["token"][0]
 		checkout_id = frappe.get_last_doc(
 			"Integration Request", {"integration_request_service": "Mpesa"}
@@ -210,9 +210,7 @@ class TestMpesaSettings(PaymentsTestSuite):
 		self.assertEqual(forged["processing"], "Rejected")
 		rejected = frappe.get_doc("Mpesa Callback Log", forged["callback_log"])
 		self.assertEqual(rejected.status, "Rejected")
-		self.assertEqual(
-			frappe.db.get_value("Integration Request", checkout_id, "status"), "Failed"
-		)
+		self.assertEqual(frappe.db.get_value("Integration Request", checkout_id, "status"), "Failed")
 
 	@patch("payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.MpesaConnector")
 	def test_balance_callback_url_carries_token(
@@ -276,9 +274,9 @@ class TestMpesaSettings(PaymentsTestSuite):
 
 		# forged callback without the token sent with the balance request must not change anything
 		forged_response = get_account_balance_callback_payload()
-		forged_response["Result"]["ResultParameters"]["ResultParameter"][0][
-			"Value"
-		] = "Working Account|KES|1.00|1.00|0.00|0.00"
+		forged_response["Result"]["ResultParameters"]["ResultParameter"][0]["Value"] = (
+			"Working Account|KES|1.00|1.00|0.00|0.00"
+		)
 		for token in (None, "wrong-token"):
 			self.assertRaises(
 				frappe.AuthenticationError, verify_callback, forged_response, token, process_balance_info
@@ -561,6 +559,72 @@ class TestMpesaSettings(PaymentsTestSuite):
 		pr.cancel()
 		pr.delete()
 		pos_invoice.delete()
+
+	@patch("payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.MpesaConnector")
+	def test_settlement_against_sales_invoice_reference(
+		self, mock_connector, mock_stk_push, mock_get_account_balance
+	):
+		# a consumer REST payment references a plain Sales Invoice, not a POS Invoice.
+		# the settlement must still book the payment and complete the request; the
+		# POS Invoice receipt write must not run against it (the field is POS-only).
+		mock_stk_push.side_effect = generate_stk_push
+		# the callback url carries the token the real push generated; capture it from there
+		mock_connector.return_value.stk_push.side_effect = (
+			lambda **kwargs: get_payment_request_response_payload(kwargs["amount"])
+		)
+
+		# the callback url is built from the request that starts the stk push
+		set_request(method="POST", base_url="https://pos.example.com")
+
+		si = create_sales_invoice(
+			qty=1,
+			rate=100,
+			company="Wind Power LLC",
+			customer="_Test Customer KES",
+			currency="KES",
+			debit_to="Debtors - WP",
+			income_account="Sales - WP",
+			cost_center="Main - WP",
+		)
+		pr = make_payment_request(
+			dt="Sales Invoice",
+			dn=si.name,
+			mute_email=1,
+			submit_doc=1,
+			return_doc=1,
+			payment_gateway="Mpesa-Payment",
+		)
+		self.assertEqual(pr.payment_channel, "Phone")
+
+		checkout_id = frappe.get_last_doc(
+			"Integration Request", {"integration_request_service": "Mpesa"}
+		).name
+		# recover the token the push sent from the callback url it built
+		callback_url = urlparse(mock_connector.return_value.stk_push.call_args.kwargs["callback_url"])
+		token = parse_qs(callback_url.query)["token"][0]
+		callback_response = get_payment_callback_payload(
+			Amount=100, CheckoutRequestID=checkout_id, MpesaReceiptNumber="SINVREC1"
+		)
+		verify_callback(callback_response, token)
+
+		# the request is settled. A Phone-channel request records the payment on
+		# itself (ERPNext's set_as_paid marks it Paid without booking a Payment
+		# Entry - that only happens for non-phone channels), so the SI's outstanding
+		# is intentionally not asserted here.
+		pr.reload()
+		self.assertEqual(pr.status, "Paid")
+		self.assertEqual(pr.outstanding_amount, 0)
+
+		# the integration request completed rather than failing
+		integration_request = frappe.get_doc("Integration Request", checkout_id)
+		self.assertEqual(integration_request.status, "Completed")
+
+		# cleanup: drop the PR and the integration request; the test framework
+		# rolls the invoice and its ledger entries back
+		integration_request.delete()
+		pr.reload()
+		pr.cancel()
+		pr.delete()
 
 
 def mock_stk_push_response(callback_tokens):

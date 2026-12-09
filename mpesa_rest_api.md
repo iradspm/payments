@@ -6,14 +6,38 @@ phone number — the endpoint resolves the company's gateway, creates the
 Payment Request, and submits it, which fires the STK push automatically.
 
 Implemented in `payments/api.py`. Verified live on `payments-local` (2026-12-09):
-initiate → STK dispatch → status polling → idempotent re-call → validation errors.
+create_invoice → initiate → STK dispatch → status polling → idempotent re-call
+→ gateway-failure cleanup → validation errors.
 
-Two endpoints:
+Three endpoints:
 
 | Endpoint | Method | Purpose |
 |---|---|---|
+| `/api/method/payments.api.create_invoice` | POST | Create + submit an invoice for a company, item and customer |
 | `/api/method/payments.api.initiate_payment` | POST | Start a payment — sends the STK prompt |
 | `/api/method/payments.api.payment_status` | GET/POST | Poll the payment status |
+
+### Full test loop in three calls
+
+```bash
+# 1. create a payable invoice for an existing company, item and customer
+curl -X POST http://localhost:8001/api/method/payments.api.create_invoice \
+  -H "Authorization: token <api_key>:<api_secret>" \
+  -H "Content-Type: application/json" \
+  -d '{"company": "ChapChap", "item_code": "ChapChap Service", "customer": "Prestiga-Biz", "amount": 250}'
+# → {"message": {"invoice": "ACC-SINV-2026-00004", ..., "status": "Unpaid"}}
+
+# 2. push the STK prompt for it
+curl -X POST http://localhost:8001/api/method/payments.api.initiate_payment \
+  -H "Authorization: token <api_key>:<api_secret>" \
+  -H "Content-Type: application/json" \
+  -d '{"reference_name": "ACC-SINV-2026-00004", "phone_number": "0712345678"}'
+# → {"message": {"success": true, "payment_request": "ACC-PRQ-2026-00047", "status": "Requested", ...}}
+
+# 3. poll until Paid (the customer approving the prompt settles it via callback)
+curl "http://localhost:8001/api/method/payments.api.payment_status?reference_name=ACC-SINV-2026-00004" \
+  -H "Authorization: token <api_key>:<api_secret>"
+```
 
 ---
 
@@ -24,7 +48,9 @@ Two endpoints:
    See `mpesa_payment_flow.md` §2.
 2. **A reference document** exists — the order/invoice being paid for.
    Supported: `Sales Order`, `Sales Invoice`, `POS Invoice`. The endpoint
-   finds the doctype automatically from the name.
+   finds the doctype automatically from the name. For testing,
+   `create_invoice` (§1) creates one per call from an existing company,
+   item and customer.
 3. **An authenticated user** with permission to create/submit Payment Requests
    (standard Frappe permissions apply — e.g. Accounts role). Not a guest endpoint.
 
@@ -42,7 +68,52 @@ Content-Type: application/json
 
 ---
 
-## 1. Initiate a payment
+## 1. Create an invoice for a company
+
+`POST /api/method/payments.api.create_invoice`
+
+Creates and submits a Sales Invoice so the pay loop can be exercised end to
+end without desk access. The company, the item being billed, and the customer
+must all already exist — the endpoint validates each and returns a specific
+error naming the one that is missing.
+
+```bash
+curl -X POST http://localhost:8001/api/method/payments.api.create_invoice \
+  -H "Authorization: token <api_key>:<api_secret>" \
+  -H "Content-Type: application/json" \
+  -d '{"company": "ChapChap", "item_code": "ChapChap Service", "customer": "Prestiga-Biz", "amount": 250}'
+```
+
+| Parameter | Required | Notes |
+|---|---|---|
+| `company` | yes | Must exist. Its Mpesa Settings must be saved first (see prerequisites). |
+| `item_code` | yes | Item to bill; must exist. |
+| `customer` | yes | Must exist; no customer is auto-created. |
+| `amount` | no | Defaults to 100. Must be > 0. |
+
+Response:
+
+```json
+{
+  "message": {
+    "invoice": "ACC-SINV-2026-00004",
+    "company": "ChapChap",
+    "customer": "Prestiga-Biz",
+    "amount": 250.0,
+    "currency": "KES",
+    "status": "Unpaid"
+  }
+}
+```
+
+The returned `invoice` name feeds straight into `initiate_payment` as
+`reference_name`. The company's default income account is used for the line;
+companies without a chart of accounts get a `Sales` income account created
+under their Income root.
+
+---
+
+## 2. Initiate a payment
 
 `POST /api/method/payments.api.initiate_payment`
 
@@ -109,7 +180,8 @@ Response:
   existing open/settled Payment Request (`reused_existing: true`) instead of
   stacking a duplicate or double-pushing.
 - If Daraja rejects the request (bad number, config problem), the call fails
-  with the exact gateway error message.
+  with the exact gateway error message and no draft Payment Request is left
+  behind — retries start clean.
 
 ### ⚠️ Phone number format
 
@@ -123,7 +195,7 @@ The rule (`sanitize_mobile_number`): `"254" + number.lstrip("0")`. Verified:
 
 ---
 
-## 2. Poll the payment status
+## 3. Poll the payment status
 
 `GET /api/method/payments.api.payment_status?payment_request=ACC-PRQ-2026-00003`
 
@@ -174,7 +246,7 @@ callback and settles the Payment Request to `Paid` automatically. Poll until
 
 ---
 
-## 3. Callback URLs (Mpesa Settings)
+## 4. Callback URLs (Mpesa Settings)
 
 Daraja posts payment results back to the site. Each **Mpesa Settings** record
 pins the public base URL its callbacks live on, under **Callback URLs**:
@@ -208,6 +280,11 @@ Request to `Paid`.
 ## What happens under the hood (for context)
 
 ```
+create_invoice(company, item_code, customer, amount?)
+  → validates company, item and customer exist
+  → creates + submits a Sales Invoice for the company
+  → returns the invoice name for initiate_payment
+
 initiate_payment(reference_name, phone_number)
   → auto-detect reference doctype, read company/customer/currency/grand_total
   → resolve the company's Phone-channel Payment Gateway Account
@@ -240,6 +317,51 @@ Full detail: `mpesa_payment_flow.md`.
   meets `grand_total`.
 - **Cancel** a submitted request with
   `POST /api/v2/document/<name>/method/cancel` if the customer abandons it.
+
+---
+
+## Improvement: one-call STK retry (`initiate_payment`)
+
+**Not implemented yet — proposed next change.** Today a customer who never
+completes the STK prompt (prompt expires on the phone, ~60s, or is cancelled)
+leaves the Payment Request stuck in `Requested` forever: Daraja sends a
+non-zero ResultCode callback, the Integration Request goes `Failed`, but the
+Payment Request is never cancelled or re-pushed. Because `initiate_payment` is
+idempotent, a plain re-call finds the stuck `Requested` request and returns
+`reused_existing: true` **without sending a new prompt** — so retrying today
+requires a desk-level cancel first:
+
+```bash
+# 1. cancel the stuck request (needs desk-level rights — consumers don't have them)
+curl -X POST http://localhost:8001/api/v2/document/ACC-PRQ-2026-00021/method/cancel \
+  -H "Authorization: token <api_key>:<api_secret>"
+
+# 2. re-initiate — the cancelled request no longer blocks, so a fresh Payment
+#    Request is created and a new STK push goes out
+curl -X POST http://localhost:8001/api/method/payments.api.initiate_payment \
+  -H "Authorization: token <api_key>:<api_secret>" -H "Content-Type: application/json" \
+  -d '{"reference_name": "ACC-SINV-2026-00003", "phone_number": "0742665816"}'
+```
+
+(If Daraja rejected the push *before* any prompt went out — bad number, config
+error — there is nothing to cancel: `initiate_payment` already deletes the
+draft on gateway failure, so a plain re-call retries cleanly.)
+
+**Proposed design:** add a `retry` flag to `initiate_payment`:
+
+- When the existing Payment Request for the reference + gateway is `Requested`
+  and older than the STK prompt timeout, cancel it and create a fresh one —
+  the new submit fires a new STK push, all in one call.
+- Keep the current idempotent behaviour for `Paid` requests and for `Requested`
+  requests still within the prompt window (re-calling must never double-push
+  while a prompt is live).
+- The cancel runs server-side with the endpoint's own permissions, so consumer
+  callers need no desk access.
+- Note: re-settling an *already-delivered* callback is deliberately not a
+  retry path — Daraja does not re-send callbacks and `verify_transaction`'s
+  replay guard ignores any Integration Request not in `Queued`. A payment that
+  failed to settle is collected again via a fresh STK push; the failed
+  Integration Request stays as the audit trail.
 
 ---
 

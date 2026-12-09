@@ -69,6 +69,15 @@ class PaymentRequestSummary(BaseModel):
 	reference_name: str
 
 
+class CreateInvoiceResponse(BaseModel):
+	invoice: str
+	company: str
+	customer: str
+	amount: float
+	currency: str
+	status: str
+
+
 class ApiError(BaseModel):
 	success: bool = False
 	message: str
@@ -167,7 +176,17 @@ def initiate_payment(reference_name, phone_number, amount=None, gateway=None):
 	pr.insert()
 	# submitting runs before_submit -> request_phone_payment -> the STK push;
 	# a gateway failure surfaces here with its exact error message
-	pr.submit()
+	try:
+		pr.submit()
+	except Exception:
+		# the gateway rejected the request before any prompt went out, so drop
+		# the draft - retries must not stack up dead payment requests. A failed
+		# cleanup must not mask the gateway's error message.
+		try:
+			pr.delete(ignore_permissions=True)
+		except Exception:
+			frappe.log_error("Could not delete draft payment request after gateway error")
+		raise
 	pr.reload()
 
 	return {
@@ -180,6 +199,96 @@ def initiate_payment(reference_name, phone_number, amount=None, gateway=None):
 		"gateway": pr.payment_gateway,
 		"reference": f"{pr.reference_doctype} {pr.reference_name}",
 		"reused_existing": False,
+	}
+
+
+@frappe.whitelist(methods=["POST"])
+@api_response(CreateInvoiceResponse)
+def create_invoice(company=None, item_code=None, customer=None, amount=None):
+	"""Create and submit a Sales Invoice so the pay loop can be exercised end to
+	end over REST. The caller supplies the company, item and customer to bill.
+	"""
+	if not (company or "").strip():
+		frappe.throw(_("company is required"))
+	company = company.strip()
+	if not frappe.db.exists("Company", company):
+		frappe.throw(_("Company {0} does not exist").format(frappe.bold(company)))
+
+	if not (item_code or "").strip():
+		frappe.throw(_("item_code is required"))
+	item_code = item_code.strip()
+	if not frappe.db.exists("Item", item_code):
+		frappe.throw(_("Item {0} does not exist").format(frappe.bold(item_code)))
+
+	amount = flt(amount) if amount not in (None, "") else 100
+	if amount <= 0:
+		frappe.throw(_("Amount must be greater than 0"))
+
+	if not (customer or "").strip():
+		frappe.throw(_("customer is required"))
+	customer = customer.strip()
+	if not frappe.db.exists("Customer", customer):
+		frappe.throw(_("Customer {0} does not exist").format(frappe.bold(customer)))
+
+	income_account = frappe.db.get_value("Company", company, "default_income_account")
+	if not income_account:
+		# a company created without the chart-of-accounts defaults still needs an
+		# income account before anything can be billed against it
+		income_root = frappe.db.get_value(
+			"Account",
+			{"company": company, "root_type": "Income", "is_group": 1, "parent_account": ["in", ("", None)]},
+			"name",
+		)
+		if not income_root:
+			frappe.throw(
+				_("Company {0} has no chart of accounts to bill against").format(frappe.bold(company))
+			)
+		income_account = frappe.get_doc(
+			{
+				"doctype": "Account",
+				"account_name": "Sales",
+				"company": company,
+				"parent_account": income_root,
+				"root_type": "Income",
+				"report_type": "Profit and Loss",
+				"account_type": "Income Account",
+				"is_group": 0,
+			}
+		).insert(ignore_permissions=True)
+		frappe.db.set_value("Company", company, "default_income_account", income_account.name)
+
+	currency = frappe.db.get_value("Company", company, "default_currency") or "KES"
+	item_name = frappe.db.get_value("Item", item_code, "item_name") or item_code
+
+	invoice = frappe.get_doc(
+		{
+			"doctype": "Sales Invoice",
+			"company": company,
+			"customer": customer,
+			"currency": currency,
+			"posting_date": frappe.utils.today(),
+			"items": [
+				{
+					"doctype": "Sales Invoice Item",
+					"item_code": item_code,
+					"item_name": item_name,
+					"qty": 1,
+					"rate": amount,
+					"income_account": income_account,
+				}
+			],
+		}
+	)
+	invoice.insert(ignore_permissions=True)
+	invoice.submit()
+
+	return {
+		"invoice": invoice.name,
+		"company": invoice.company,
+		"customer": invoice.customer,
+		"amount": invoice.grand_total,
+		"currency": invoice.currency,
+		"status": invoice.status,
 	}
 
 
@@ -284,6 +393,24 @@ def resolve_gateway_account(company, gateway=None):
 	)
 	if not rows:
 		if gateway:
+			# the gateway exists but its Phone accounts belong to other companies - say so,
+			# since the usual cause is a settings doc saved under the wrong company
+			owners = frappe.get_all(
+				"Payment Gateway Account",
+				filters={"parent": gateway, "payment_channel": "Phone"},
+				pluck="company",
+				distinct=True,
+			)
+			if owners:
+				frappe.throw(
+					_(
+						"Gateway {0} belongs to company {1}, not {2} - pass a gateway configured for {2}"
+					).format(
+						frappe.bold(gateway),
+						" / ".join(frappe.bold(owner) for owner in owners),
+						frappe.bold(company),
+					)
+				)
 			frappe.throw(
 				_("Gateway {0} has no Phone payment account configured for {1}").format(
 					frappe.bold(gateway), frappe.bold(company)
