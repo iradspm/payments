@@ -320,6 +320,51 @@ Full detail: `mpesa_payment_flow.md`.
 
 ---
 
+## Improvement: one-call STK retry (`initiate_payment`)
+
+**Not implemented yet — proposed next change.** Today a customer who never
+completes the STK prompt (prompt expires on the phone, ~60s, or is cancelled)
+leaves the Payment Request stuck in `Requested` forever: Daraja sends a
+non-zero ResultCode callback, the Integration Request goes `Failed`, but the
+Payment Request is never cancelled or re-pushed. Because `initiate_payment` is
+idempotent, a plain re-call finds the stuck `Requested` request and returns
+`reused_existing: true` **without sending a new prompt** — so retrying today
+requires a desk-level cancel first:
+
+```bash
+# 1. cancel the stuck request (needs desk-level rights — consumers don't have them)
+curl -X POST http://localhost:8001/api/v2/document/ACC-PRQ-2026-00021/method/cancel \
+  -H "Authorization: token <api_key>:<api_secret>"
+
+# 2. re-initiate — the cancelled request no longer blocks, so a fresh Payment
+#    Request is created and a new STK push goes out
+curl -X POST http://localhost:8001/api/method/payments.api.initiate_payment \
+  -H "Authorization: token <api_key>:<api_secret>" -H "Content-Type: application/json" \
+  -d '{"reference_name": "ACC-SINV-2026-00003", "phone_number": "0742665816"}'
+```
+
+(If Daraja rejected the push *before* any prompt went out — bad number, config
+error — there is nothing to cancel: `initiate_payment` already deletes the
+draft on gateway failure, so a plain re-call retries cleanly.)
+
+**Proposed design:** add a `retry` flag to `initiate_payment`:
+
+- When the existing Payment Request for the reference + gateway is `Requested`
+  and older than the STK prompt timeout, cancel it and create a fresh one —
+  the new submit fires a new STK push, all in one call.
+- Keep the current idempotent behaviour for `Paid` requests and for `Requested`
+  requests still within the prompt window (re-calling must never double-push
+  while a prompt is live).
+- The cancel runs server-side with the endpoint's own permissions, so consumer
+  callers need no desk access.
+- Note: re-settling an *already-delivered* callback is deliberately not a
+  retry path — Daraja does not re-send callbacks and `verify_transaction`'s
+  replay guard ignores any Integration Request not in `Queued`. A payment that
+  failed to settle is collected again via a fresh STK push; the failed
+  Integration Request stays as the audit trail.
+
+---
+
 ## Appendix — the low-level (generic) flow
 
 The endpoints above wrap the generic Frappe flow, which remains available for

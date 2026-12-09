@@ -237,3 +237,8 @@ Request → Paid, cashier notified in real time.
 - `create_mode_of_payment` still has its own `get_default_company()` fallback
   for callers that pass no company; the M-Pesa `on_update` path always passes
   the company explicitly.
+- A customer who never completes the STK prompt leaves the Payment Request
+  stuck in `Requested`; retrying needs a desk-level cancel today. A one-call
+  `retry` flag on the consumer `initiate_payment` endpoint is proposed in
+  `mpesa_rest_api.md` § "Improvement: one-call STK retry" — not implemented
+  yet. The same gap will apply to Airtel's async-notification flow.
