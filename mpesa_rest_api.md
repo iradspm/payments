@@ -83,7 +83,7 @@ curl -X POST http://localhost:8001/api/method/payments.api.initiate_payment \
 | `reference_name` | yes | Name of the document being paid for (Sales Order / Sales Invoice / POS Invoice). Doctype auto-detected. |
 | `phone_number` | yes | Customer mobile, **local format** (`07XXXXXXXX` or `7XXXXXXXX`). |
 | `amount` | no | Defaults to the reference document's grand total. Must be > 0. |
-| `gateway` | no | Only needed when a company has several Phone gateways configured — pass the gateway name (the error message lists the options). |
+| `gateway` | no | Only needed when a company has several Phone gateways configured — pass the gateway name (the error message lists the options). It must belong to the reference document's company. |
 
 Response:
 
