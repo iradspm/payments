@@ -13,18 +13,18 @@ Three endpoints:
 
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/api/method/payments.api.create_invoice` | POST | Create + submit an invoice for a company (test helper) |
+| `/api/method/payments.api.create_invoice` | POST | Create + submit an invoice for a company, item and customer |
 | `/api/method/payments.api.initiate_payment` | POST | Start a payment — sends the STK prompt |
 | `/api/method/payments.api.payment_status` | GET/POST | Poll the payment status |
 
 ### Full test loop in three calls
 
 ```bash
-# 1. create a payable invoice for the company (customer/service auto-provisioned)
+# 1. create a payable invoice for an existing company, item and customer
 curl -X POST http://localhost:8001/api/method/payments.api.create_invoice \
   -H "Authorization: token <api_key>:<api_secret>" \
   -H "Content-Type: application/json" \
-  -d '{"company": "ChapChap", "amount": 250}'
+  -d '{"company": "ChapChap", "item_code": "ChapChap Service", "customer": "Prestiga-Biz", "amount": 250}'
 # → {"message": {"invoice": "ACC-SINV-2026-00004", ..., "status": "Unpaid"}}
 
 # 2. push the STK prompt for it
@@ -49,7 +49,8 @@ curl "http://localhost:8001/api/method/payments.api.payment_status?reference_nam
 2. **A reference document** exists — the order/invoice being paid for.
    Supported: `Sales Order`, `Sales Invoice`, `POS Invoice`. The endpoint
    finds the doctype automatically from the name. For testing,
-   `create_invoice` (§1) provisions one per call.
+   `create_invoice` (§1) creates one per call from an existing company,
+   item and customer.
 3. **An authenticated user** with permission to create/submit Payment Requests
    (standard Frappe permissions apply — e.g. Accounts role). Not a guest endpoint.
 
@@ -72,29 +73,22 @@ Content-Type: application/json
 `POST /api/method/payments.api.create_invoice`
 
 Creates and submits a Sales Invoice so the pay loop can be exercised end to
-end without desk access. The customer and the billed service are provisioned
-on first use, so a bare company name is enough.
+end without desk access. The company, the item being billed, and the customer
+must all already exist — the endpoint validates each and returns a specific
+error naming the one that is missing.
 
 ```bash
 curl -X POST http://localhost:8001/api/method/payments.api.create_invoice \
   -H "Authorization: token <api_key>:<api_secret>" \
   -H "Content-Type: application/json" \
-  -d '{"company": "ChapChap", "amount": 250}'
-```
-
-With an explicit customer (existing or new — created if it does not exist):
-
-```bash
-curl -X POST http://localhost:8001/api/method/payments.api.create_invoice \
-  -H "Authorization: token <api_key>:<api_secret>" \
-  -H "Content-Type: application/json" \
-  -d '{"company": "ChapChap", "customer": "Prestiga-Biz", "amount": 750}'
+  -d '{"company": "ChapChap", "item_code": "ChapChap Service", "customer": "Prestiga-Biz", "amount": 250}'
 ```
 
 | Parameter | Required | Notes |
 |---|---|---|
 | `company` | yes | Must exist. Its Mpesa Settings must be saved first (see prerequisites). |
-| `customer` | no | Defaults to `M-Pesa Test Customer`; created if missing. |
+| `item_code` | yes | Item to bill; must exist. |
+| `customer` | yes | Must exist; no customer is auto-created. |
 | `amount` | no | Defaults to 100. Must be > 0. |
 
 Response:
@@ -104,7 +98,7 @@ Response:
   "message": {
     "invoice": "ACC-SINV-2026-00004",
     "company": "ChapChap",
-    "customer": "M-Pesa Test Customer",
+    "customer": "Prestiga-Biz",
     "amount": 250.0,
     "currency": "KES",
     "status": "Unpaid"
@@ -286,8 +280,8 @@ Request to `Paid`.
 ## What happens under the hood (for context)
 
 ```
-create_invoice(company, customer?, amount?)
-  → provisions customer + test service on first use
+create_invoice(company, item_code, customer, amount?)
+  → validates company, item and customer exist
   → creates + submits a Sales Invoice for the company
   → returns the invoice name for initiate_payment
 

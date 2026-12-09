@@ -204,10 +204,9 @@ def initiate_payment(reference_name, phone_number, amount=None, gateway=None):
 
 @frappe.whitelist(methods=["POST"])
 @api_response(CreateInvoiceResponse)
-def create_invoice(company=None, customer=None, amount=None):
+def create_invoice(company=None, item_code=None, customer=None, amount=None):
 	"""Create and submit a Sales Invoice so the pay loop can be exercised end to
-	end over REST. The customer and the billed service are provisioned on first
-	use, so a bare company name is enough to get a payable invoice.
+	end over REST. The caller supplies the company, item and customer to bill.
 	"""
 	if not (company or "").strip():
 		frappe.throw(_("company is required"))
@@ -215,33 +214,21 @@ def create_invoice(company=None, customer=None, amount=None):
 	if not frappe.db.exists("Company", company):
 		frappe.throw(_("Company {0} does not exist").format(frappe.bold(company)))
 
+	if not (item_code or "").strip():
+		frappe.throw(_("item_code is required"))
+	item_code = item_code.strip()
+	if not frappe.db.exists("Item", item_code):
+		frappe.throw(_("Item {0} does not exist").format(frappe.bold(item_code)))
+
 	amount = flt(amount) if amount not in (None, "") else 100
 	if amount <= 0:
 		frappe.throw(_("Amount must be greater than 0"))
 
-	customer = (customer or "").strip() or "M-Pesa Test Customer"
+	if not (customer or "").strip():
+		frappe.throw(_("customer is required"))
+	customer = customer.strip()
 	if not frappe.db.exists("Customer", customer):
-		frappe.get_doc(
-			{
-				"doctype": "Customer",
-				"customer_name": customer,
-				"customer_type": "Individual",
-				"territory": "All Territories",
-			}
-		).insert(ignore_permissions=True)
-
-	if not frappe.db.exists("Item", "M-Pesa Test Service"):
-		frappe.get_doc(
-			{
-				"doctype": "Item",
-				"item_code": "M-Pesa Test Service",
-				"item_name": "M-Pesa Test Service",
-				"item_group": "Services",
-				"is_stock_item": 0,
-				"is_sales_item": 1,
-				"include_item_in_manufacturing": 0,
-			}
-		).insert(ignore_permissions=True)
+		frappe.throw(_("Customer {0} does not exist").format(frappe.bold(customer)))
 
 	income_account = frappe.db.get_value("Company", company, "default_income_account")
 	if not income_account:
@@ -271,6 +258,7 @@ def create_invoice(company=None, customer=None, amount=None):
 		frappe.db.set_value("Company", company, "default_income_account", income_account.name)
 
 	currency = frappe.db.get_value("Company", company, "default_currency") or "KES"
+	item_name = frappe.db.get_value("Item", item_code, "item_name") or item_code
 
 	invoice = frappe.get_doc(
 		{
@@ -282,9 +270,8 @@ def create_invoice(company=None, customer=None, amount=None):
 			"items": [
 				{
 					"doctype": "Sales Invoice Item",
-					"item_code": "M-Pesa Test Service",
-					"item_name": "M-Pesa Test Service",
-					"description": _("Mobile money payment test"),
+					"item_code": item_code,
+					"item_name": item_name,
 					"qty": 1,
 					"rate": amount,
 					"income_account": income_account,
