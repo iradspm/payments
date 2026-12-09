@@ -63,9 +63,7 @@ class MpesaSettings(Document):
 		)
 
 		# required to fetch the bank account details from the payment gateway account
-		create_mode_of_payment(
-			"Mpesa-" + self.payment_gateway_name, payment_type="Phone", company=company
-		)
+		create_mode_of_payment("Mpesa-" + self.payment_gateway_name, payment_type="Phone", company=company)
 
 		if "erpnext" in frappe.get_installed_apps():
 			try:
@@ -241,12 +239,24 @@ def verify_transaction(**kwargs):
 				if total_paid >= pr.grand_total:
 					pr.run_method("on_payment_authorized", "Completed")
 					success = True
-
-				frappe.db.set_value("POS Invoice", pr.reference_name, "mpesa_receipt_number", mpesa_receipts)
-				integration_request.handle_success(transaction_response)
 			except Exception:
+				# the payment itself did not settle - record the failure before anything
+				# else, so a later error cannot mask it and leave the request hanging
 				integration_request.handle_failure(transaction_response)
-				frappe.log_error("Mpesa: Failed to verify transaction")
+				frappe.log_error("Mpesa: Failed to verify transaction", frappe.get_traceback())
+				transaction_response = None
+
+			if transaction_response is not None:
+				try:
+					# the receipt field is a custom POS Invoice field; consumer references
+					# can be plain Sales Invoices, which have no such field
+					if pr.reference_doctype == "POS Invoice":
+						frappe.db.set_value(
+							"POS Invoice", pr.reference_name, "mpesa_receipt_number", mpesa_receipts
+						)
+					integration_request.handle_success(transaction_response)
+				except Exception:
+					frappe.log_error("Mpesa: Failed to record transaction receipt", frappe.get_traceback())
 
 	else:
 		integration_request.handle_failure(transaction_response)
@@ -259,9 +269,7 @@ def verify_transaction(**kwargs):
 		message={
 			"amount": total_paid,
 			"success": success,
-			"failure_message": transaction_response["ResultDesc"]
-			if transaction_response["ResultCode"] != 0
-			else "",
+			"failure_message": (transaction_response or {}).get("ResultDesc", "") if not success else "",
 		},
 	)
 
@@ -445,9 +453,7 @@ def create_mode_of_payment(gateway, payment_type="General", company=None):
 		# change (or a first save for a new company) must add this company's account row -
 		# ERPNext rejects the POS Profile without one
 		if payment_gateway_account:
-			existing = next(
-				(row for row in mode_of_payment.accounts if row.company == company), None
-			)
+			existing = next((row for row in mode_of_payment.accounts if row.company == company), None)
 			if not existing:
 				mode_of_payment.append(
 					"accounts",
