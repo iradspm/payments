@@ -18,6 +18,14 @@ from payments.payment_gateways.doctype.mpesa_settings.mpesa_custom_fields import
 )
 from payments.utils import erpnext_app_import_guard
 
+# Daraja's STK Push Query also answers for transactions still in flight, and
+# its in-flight codes are undocumented - 4999 ("still under processing") was
+# observed in the sandbox. Only a known terminal failure code justifies
+# releasing the request; any other non-zero code leaves the state alone,
+# because failing a payment that later succeeds is the direction that strands
+# money. Callbacks need no such gate - they only fire on final states.
+TERMINAL_FAILURE_RESULT_CODES = {"1", "1001", "1019", "1025", "1032", "1037", "2001", "9999"}
+
 
 class MpesaSettings(Document):
 	supported_currencies = ("KES",)
@@ -371,8 +379,9 @@ def reconcile_stk_query_result(integration_request, query_response):
 	Daraja's query returns only the processing verdict - the amount was already
 	pushed, so it is read back from the request's stored payload, and the receipt
 	stays empty (only the callback carries one). A response without a ResultCode
-	is a Daraja-side error (unknown id, query refused): the state is left alone
-	so a later poll can still reconcile it.
+	is a Daraja-side error, and a non-terminal ResultCode means the transaction
+	is still in flight: in both cases the state is left alone so a later poll
+	can still reconcile it.
 	"""
 	result = frappe._dict(
 		settled=False,
@@ -397,6 +406,11 @@ def reconcile_stk_query_result(integration_request, query_response):
 	result.result_desc = query_response.get("ResultDesc", "")
 
 	if result_code != "0":
+		if result_code not in TERMINAL_FAILURE_RESULT_CODES:
+			# a non-terminal code means Daraja still has the transaction in
+			# flight - leave the request alone, the same as a missing ResultCode
+			result.status = ""
+			return result
 		integration_request.handle_failure(query_response)
 		# the push failed on Daraja's side - release the request so a retry pushes fresh
 		release_payment_request_on_failure(integration_request)

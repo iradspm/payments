@@ -1124,6 +1124,60 @@ class TestMpesaSettings(PaymentsTestSuite):
 		self.assertEqual(self._count_mpesa_requests(again["payment_request"]), 1)
 
 	@patch("payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.MpesaConnector")
+	def test_stk_query_pending_code_leaves_request_alone(
+		self, mock_connector, mock_stk_push, mock_get_account_balance
+	):
+		from payments.api import check_payment_status, initiate_payment
+
+		mock_stk_push.side_effect = generate_stk_push
+		mock_connector.return_value.stk_push.side_effect = (
+			lambda **kwargs: get_payment_request_response_payload(kwargs["amount"])
+		)
+		set_request(method="POST", base_url="https://pos.example.com")
+		create_mpesa_settings(payment_gateway_name="ChapChap KES", company="ChapChap")
+		si = create_consumer_sales_invoice()
+
+		first = initiate_payment(
+			reference_name=si.name, phone_number="0742665816", gateway="Mpesa-ChapChap KES"
+		)
+		checkout_id = frappe.get_last_doc(
+			"Integration Request", {"integration_request_service": "Mpesa"}
+		).name
+		# Daraja still has the transaction in flight - 4999 is an undocumented
+		# sandbox code, and a pending verdict must never release the request
+		mock_connector.return_value.stk_push_query.return_value = {
+			"MerchantRequestID": "8071-27184008-1",
+			"CheckoutRequestID": checkout_id,
+			"ResultCode": 4999,
+			"ResultDesc": "The transaction is still under processing",
+		}
+		frappe.db.set_value(
+			"Integration Request",
+			checkout_id,
+			"creation",
+			frappe.utils.now_datetime() - timedelta(minutes=10),
+		)
+		result = check_payment_status(reference_name=si.name)
+
+		self.assertFalse(result["settled_now"])
+		# the request keeps its real status - nothing was mutated
+		self.assertEqual(result["status"], "Requested")
+		self.assertEqual(result["daraja_result"], "The transaction is still under processing")
+		self.assertEqual(frappe.db.get_value("Integration Request", checkout_id, "status"), "Queued")
+		self.assertEqual(
+			frappe.db.get_value("Payment Request", first["payment_request"], "status"), "Requested"
+		)
+
+		# the request stays reconcilable - a later poll queries Daraja again
+		mock_connector.return_value.stk_push_query.reset_mock()
+		again = check_payment_status(reference_name=si.name)
+		self.assertFalse(again["settled_now"])
+		mock_connector.return_value.stk_push_query.assert_called_once()
+
+		# cleanup: cancel the still-open request; tearDown wipes its queued IR
+		frappe.get_doc("Payment Request", first["payment_request"]).cancel()
+
+	@patch("payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.MpesaConnector")
 	def test_check_payment_status_skips_query_for_settled_requests(
 		self, mock_connector, mock_stk_push, mock_get_account_balance
 	):

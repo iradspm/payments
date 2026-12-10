@@ -464,7 +464,7 @@ def payment_status(payment_request=None, reference_name=None):
 	}
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 @api_response(PaymentCheckResponse)
 def check_payment_status(reference_name=None, payment_request=None):
 	if not (reference_name or "").strip() and not (payment_request or "").strip():
