@@ -17,6 +17,7 @@ Three endpoints:
 | `/api/method/payments.api.create_customer` | POST | Create a customer, or return the existing one (idempotent on name) |
 | `/api/method/payments.api.initiate_payment` | POST | Start a payment — sends the STK prompt |
 | `/api/method/payments.api.payment_status` | GET/POST | Poll the payment status |
+| `/api/method/payments.api.check_payment_status` | POST | Ask Daraja about a stuck prompt and reconcile it — settle, release, or leave alone (§3a) |
 
 ### Full test loop in three calls
 
@@ -384,6 +385,94 @@ callback and settles the Payment Request to `Paid` automatically. Poll until
 
 ---
 
+## 3a. Checking a stuck payment — asking Daraja directly
+
+`payment_status` (§3) only reports what the site knows. If Daraja's callback
+never arrived, the request stays `Requested` forever — even when the customer
+did pay. `check_payment_status` closes that gap: it asks Daraja about the
+pending STK push (**STK Push Query**, `POST /mpesa/stkpushquery/v1/query`) and
+reconciles the answer.
+
+POST only — it changes state, and Frappe rolls back non-POST transactions.
+
+```bash
+# by reference (finds the latest payment for that document)
+curl -X POST http://localhost:8001/api/method/payments.api.check_payment_status \
+  -H "Authorization: token <api_key>:<api_secret>" \
+  -H "Content-Type: application/json" \
+  -d '{"reference_name": "ACC-SINV-2026-00002"}'
+
+# or by the Payment Request name returned by initiate_payment
+curl -X POST http://localhost:8001/api/method/payments.api.check_payment_status \
+  -H "Authorization: token <api_key>:<api_secret>" \
+  -H "Content-Type: application/json" \
+  -d '{"payment_request": "ACC-PRQ-2026-00003"}'
+```
+
+| Parameter | Notes |
+|---|---|
+| `payment_request` | The name returned by `initiate_payment`. |
+| `reference_name` | The document being paid for — alternative lookup. The Payment Request's own name is also accepted. |
+
+Response:
+
+```json
+{
+  "message": {
+    "payment_request": "ACC-PRQ-2026-00003",
+    "status": "Paid",
+    "amount": 500.0,
+    "currency": "KES",
+    "gateway": "Mpesa-ChapChap Mpesa",
+    "reference_doctype": "Sales Invoice",
+    "reference_name": "ACC-SINV-2026-00002",
+    "mpesa_receipt_number": null,
+    "settled_now": true,
+    "daraja_result": "The service request has been processed successfully."
+  }
+}
+```
+
+What the call does:
+
+- **Not `Requested`** → nothing to check: the current status is returned as-is
+  (`settled_now: false`) and Daraja is not queried.
+- **`Requested`, prompt still within its 120s window** → never reconciled: the
+  prompt may still be answerable on the phone, and Daraja's verdict on a live
+  prompt cannot be trusted with a release. `daraja_result` says so — poll
+  again shortly. (The same rule the `retry` flag applies.)
+- **`Requested`, prompt past its window** → the latest push still awaiting a
+  callback is found and Daraja is asked its outcome:
+  - **Success (`ResultCode 0`)** → the payment settles right here: the pushed
+    amount is read back from the stored request payload and the Payment
+    Request goes `Paid` — a Payment Entry is booked for consumer Sales Invoice
+    references, the same rules as the callback path. `settled_now: true`.
+  - **Failure (terminal code: `1032` user cancelled, `1037` timeout, …)** →
+    the Integration Request is marked failed and the stuck Payment Request
+    released — a plain `initiate_payment` re-call then pushes a fresh prompt
+    (see [Retrying failed payments](#retrying-failed-payments)).
+  - **Pending (any other non-zero code, e.g. the sandbox's `4999` "still
+    under processing")** → Daraja is still working on the transaction: state
+    left untouched, so a later poll can still reconcile it. Unknown codes
+    count as pending — failing a payment that later succeeds is the direction
+    that strands money.
+  - **No `ResultCode` at all** (unknown id, query refused) → a Daraja-side
+    error: same — state left untouched (`daraja_result` explains), and a
+    later poll can still reconcile it.
+
+Caveats:
+
+- Daraja's query response carries **no amount and no receipt number** — only
+  the processing verdict. The amount is therefore read from the request's own
+  stored payload, and `mpesa_receipt_number` stays `null` for payments settled
+  this way (only the callback delivers a receipt). The settled Integration
+  Request records `SettledVia: "stkpushquery"` in its output, so the two
+  settlement paths stay distinguishable.
+- A callback landing while the query is in flight wins: the request is
+  re-checked before any mutation, and one no longer `Queued` is left alone.
+
+---
+
 ## 4. Callback URLs (Mpesa Settings)
 
 Daraja posts payment results back to the site. Each **Mpesa Settings** record
@@ -443,6 +532,18 @@ Customer enters PIN on phone
       validates the callback token, guards against replay
       ResultCode 0 → Payment Request on_payment_authorized("Completed") → Paid
       writes mpesa_receipt_number, updates the POS screen in realtime
+check_payment_status(reference_name? / payment_request?)   ← the callback lost?
+  → not Requested → return the current status, Daraja not queried
+  → latest Queued Integration Request for the Payment Request
+      younger than 120s → "still within its window", no query
+  → query_stk_push_status() → Daraja /mpesa/stkpushquery/v1/query
+  → reconcile_stk_query_result()
+      ResultCode 0 → settle from the stored request_amount (Payment Entry for
+                     consumer SIs + on_payment_authorized) → handle_success
+                     with the SettledVia: "stkpushquery" marker
+      terminal failure code (1032, 1037, …) → handle_failure + release the
+                     Payment Request for a fresh push
+      pending/unknown code or no ResultCode → state untouched, poll again
 ```
 
 Full detail: `mpesa_payment_flow.md`.
@@ -498,6 +599,11 @@ curl -X POST http://localhost:8001/api/method/payments.api.initiate_payment \
     "retry": true
   }'
 ```
+
+**When in doubt, ask Daraja.** If you are not sure whether the callback
+arrived, `check_payment_status` (§3a) actively queries Daraja about the stuck
+prompt — it settles the request when the customer already paid, releases it
+when the prompt died, and leaves it alone while Daraja is still processing.
 
 Guarantees:
 

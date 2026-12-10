@@ -10,13 +10,21 @@ import frappe
 from frappe import _
 from frappe.integrations.utils import create_request_log
 from frappe.model.document import Document
-from frappe.utils import call_hook_method, fmt_money, get_request_site_address
+from frappe.utils import call_hook_method, flt, fmt_money, get_request_site_address
 
 from payments.payment_gateways.doctype.mpesa_settings.mpesa_connector import MpesaConnector
 from payments.payment_gateways.doctype.mpesa_settings.mpesa_custom_fields import (
 	create_custom_pos_fields,
 )
 from payments.utils import erpnext_app_import_guard
+
+# Daraja's STK Push Query also answers for transactions still in flight, and
+# its in-flight codes are undocumented - 4999 ("still under processing") was
+# observed in the sandbox. Only a known terminal failure code justifies
+# releasing the request; any other non-zero code leaves the state alone,
+# because failing a payment that later succeeds is the direction that strands
+# money. Callbacks need no such gate - they only fire on final states.
+TERMINAL_FAILURE_RESULT_CODES = {"1", "1001", "1019", "1025", "1032", "1037", "2001", "9999"}
 
 
 class MpesaSettings(Document):
@@ -330,6 +338,146 @@ def release_payment_request_on_failure(integration_request):
 		frappe.log_error(
 			"Mpesa: Failed to release payment request after failed STK", frappe.get_traceback()
 		)
+
+
+def query_stk_push_status(payment_gateway, checkout_request_id):
+	"""Ask Daraja for the outcome of an STK push - the safety net for a push whose
+	callback never arrived. Keyed by the CheckoutRequestID (the Integration
+	Request's own name); the response carries the processing ResultCode/ResultDesc
+	but no amount and no receipt number."""
+	try:
+		mpesa_settings = frappe.get_doc("Mpesa Settings", payment_gateway[6:])
+
+		env = "production" if not mpesa_settings.sandbox else "sandbox"
+		# for sandbox, business shortcode is same as till number
+		business_shortcode = (
+			mpesa_settings.business_shortcode if env == "production" else mpesa_settings.till_number
+		)
+
+		connector = MpesaConnector(
+			env=env,
+			app_key=mpesa_settings.consumer_key,
+			app_secret=mpesa_settings.get_password("consumer_secret"),
+		)
+
+		return connector.stk_push_query(
+			business_shortcode=business_shortcode,
+			passcode=mpesa_settings.get_password("online_passkey"),
+			checkout_request_id=checkout_request_id,
+		)
+	except Exception:
+		frappe.log_error("Mpesa: Failed to query the STK push status")
+		frappe.throw(
+			_("Issue detected with Mpesa configuration, check the error logs for more details"),
+			title=_("Mpesa Query Error"),
+		)
+
+
+def reconcile_stk_query_result(integration_request, query_response):
+	"""Settle or release a stuck request from an STK Push Query result.
+
+	Daraja's query returns only the processing verdict - the amount was already
+	pushed, so it is read back from the request's stored payload, and the receipt
+	stays empty (only the callback carries one). A response without a ResultCode
+	is a Daraja-side error, and a non-terminal ResultCode means the transaction
+	is still in flight: in both cases the state is left alone so a later poll
+	can still reconcile it.
+	"""
+	result = frappe._dict(
+		settled=False,
+		status=integration_request.status,
+		result_desc="",
+	)
+
+	result_code = str(query_response.get("ResultCode", "")) if isinstance(query_response, dict) else ""
+	if not result_code:
+		if isinstance(query_response, dict):
+			result.result_desc = query_response.get("ResponseDescription", "")
+		result.status = "Query Error"
+		return result
+
+	# the callback may have settled while the query was in flight - never race it
+	integration_request.reload()
+	if integration_request.status != "Queued":
+		result.status = integration_request.status
+		result.result_desc = query_response.get("ResultDesc", "")
+		return result
+
+	result.result_desc = query_response.get("ResultDesc", "")
+
+	if result_code != "0":
+		if result_code not in TERMINAL_FAILURE_RESULT_CODES:
+			# a non-terminal code means Daraja still has the transaction in
+			# flight - leave the request alone, the same as a missing ResultCode
+			result.status = ""
+			return result
+		integration_request.handle_failure(query_response)
+		# the push failed on Daraja's side - release the request so a retry pushes fresh
+		release_payment_request_on_failure(integration_request)
+		pr_status = frappe.db.get_value(
+			"Payment Request", integration_request.reference_docname, "status"
+		)
+		result.status = pr_status or "Failed"
+		return result
+
+	# success: settle through the same rules the callback uses - the pushed amount
+	# plus any completed parts must meet the request's grand total
+	transaction_data = frappe._dict(loads(integration_request.data))
+	amount = flt(transaction_data.request_amount)
+	query_output = {
+		"ResultCode": result_code,
+		"ResultDesc": result.result_desc,
+		"SettledVia": "stkpushquery",
+		# callback-shaped so a split settlement can read this part's amount back
+		"CallbackMetadata": {
+			"Item": [
+				{"Name": "Amount", "Value": str(amount)},
+				{"Name": "MpesaReceiptNumber", "Value": ""},
+			]
+		},
+	}
+
+	try:
+		pr = frappe.get_doc(
+			integration_request.reference_doctype, integration_request.reference_docname
+		)
+		mpesa_receipts, completed_payments = get_completed_integration_requests_info(
+			integration_request.reference_doctype, integration_request.reference_docname, integration_request.name
+		)
+		total_paid = amount + sum(completed_payments)
+		mpesa_receipts = ", ".join([receipt for receipt in [*mpesa_receipts, ""] if receipt])
+
+		if total_paid >= pr.grand_total:
+			if pr.payment_channel == "Phone" and pr.reference_doctype == "Sales Invoice":
+				# same reason as the callback path: a consumer Sales Invoice referenced
+				# by a Phone-channel request would stay Unpaid without its Payment Entry
+				with erpnext_app_import_guard():
+					from erpnext.accounts.doctype.payment_request.payment_request import (
+						run_as_administrator,
+					)
+
+				with run_as_administrator():
+					pr.create_payment_entry()
+			pr.run_method("on_payment_authorized", "Completed")
+			result.settled = True
+
+		if mpesa_receipts:
+			frappe.db.set_value("Payment Request", pr.name, "mpesa_receipt_number", mpesa_receipts)
+			if pr.reference_doctype == "POS Invoice":
+				frappe.db.set_value(
+					"POS Invoice", pr.reference_name, "mpesa_receipt_number", mpesa_receipts
+				)
+		integration_request.handle_success(query_output)
+	except Exception:
+		integration_request.handle_failure(query_response)
+		frappe.log_error("Mpesa: Failed to settle from STK query", frappe.get_traceback())
+		result.status = "Failed"
+		return result
+
+	result.status = frappe.db.get_value(
+		"Payment Request", integration_request.reference_docname, "status"
+	) or "Completed"
+	return result
 
 
 def get_callback_token_hash(token):
