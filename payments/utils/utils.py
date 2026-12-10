@@ -297,6 +297,13 @@ def get_payments_erpnext_custom_fields():
 				"label": "Phone Number",
 				"insert_after": "column_break_iiuv",
 			},
+			{
+				"fieldname": "mpesa_receipt_number",
+				"fieldtype": "Data",
+				"label": "Mpesa Receipt Number",
+				"read_only": 1,
+				"insert_after": "phone_number",
+			},
 		],
 	}
 

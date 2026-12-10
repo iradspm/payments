@@ -301,18 +301,32 @@ def payment_status(payment_request=None, reference_name=None):
 	if payment_request:
 		pr = frappe.get_doc("Payment Request", payment_request)
 	else:
+		reference = str(reference_name).strip()
 		rows = frappe.get_all(
 			"Payment Request",
-			filters={"reference_name": str(reference_name).strip()},
+			filters={"reference_name": reference},
 			fields=["name", "creation"],
 		)
+		if not rows:
+			# a caller holding only the Payment Request's own name passes it here
+			rows = frappe.get_all(
+				"Payment Request",
+				filters={"name": reference},
+				fields=["name", "creation"],
+			)
 		if not rows:
 			frappe.throw(_("No payment found for {0}").format(frappe.bold(reference_name)))
 		rows.sort(key=lambda row: row.creation, reverse=True)
 		pr = frappe.get_doc("Payment Request", rows[0].name)
 
-	receipt = None
-	if pr.reference_doctype and frappe.get_meta(pr.reference_doctype).has_field("mpesa_receipt_number"):
+	# settlement records the receipts on the request; the reference document's field
+	# is the fallback for POS invoices settled before the request field existed
+	receipt = pr.get("mpesa_receipt_number")
+	if (
+		not receipt
+		and pr.reference_doctype
+		and frappe.get_meta(pr.reference_doctype).has_field("mpesa_receipt_number")
+	):
 		receipt = frappe.db.get_value(pr.reference_doctype, pr.reference_name, "mpesa_receipt_number")
 
 	return {

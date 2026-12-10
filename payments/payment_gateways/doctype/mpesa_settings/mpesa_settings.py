@@ -237,6 +237,18 @@ def verify_transaction(**kwargs):
 				mpesa_receipts = ", ".join([*mpesa_receipts, mpesa_receipt])
 
 				if total_paid >= pr.grand_total:
+					if pr.payment_channel == "Phone" and pr.reference_doctype == "Sales Invoice":
+						# ERPNext skips the Payment Entry for Phone-channel requests because the
+						# POS flow submits its invoice already paid - a consumer Sales Invoice
+						# referenced the same way would stay Unpaid forever, so book it here,
+						# before on_payment_authorized zeroes the request's outstanding
+						with erpnext_app_import_guard():
+							from erpnext.accounts.doctype.payment_request.payment_request import (
+								run_as_administrator,
+							)
+
+						with run_as_administrator():
+							pr.create_payment_entry()
 					pr.run_method("on_payment_authorized", "Completed")
 					success = True
 			except Exception:
@@ -248,6 +260,11 @@ def verify_transaction(**kwargs):
 
 			if transaction_response is not None:
 				try:
+					# the request carries the receipts so every reference type reports
+					# them through payment_status, not just POS Invoices
+					frappe.db.set_value(
+						"Payment Request", pr.name, "mpesa_receipt_number", mpesa_receipts
+					)
 					# the receipt field is a custom POS Invoice field; consumer references
 					# can be plain Sales Invoices, which have no such field
 					if pr.reference_doctype == "POS Invoice":
