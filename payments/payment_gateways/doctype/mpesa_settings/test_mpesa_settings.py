@@ -2,7 +2,7 @@
 # See license.txt
 
 from datetime import timedelta
-from json import dumps
+from json import dumps, loads
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
@@ -110,11 +110,16 @@ class TestMpesaSettings(PaymentsTestSuite):
 		# put back the site's real POS Profiles that make_pos_profile() blanket-deleted
 		self._restore_pos_profiles()
 		# the walk-in customers are created by Mpesa Settings.on_update, which commits -
-		# they survive the per-test rollback, so delete the ones this module created
+		# they survive the per-test rollback, so delete the ones this module created.
+		# a customer the site's live POS Profile bills walk-ins to is not this module's
+		# to delete - the link check rejects it, and the profile outlives the test
 		for company in ("Wind Power LLC", "ChapChap"):
 			name = frappe.db.get_value("Customer", {"walk_in_company": company}, "name")
 			if name:
-				frappe.delete_doc("Customer", name, ignore_permissions=True)
+				try:
+					frappe.delete_doc("Customer", name, ignore_permissions=True)
+				except frappe.LinkExistsError:
+					continue
 		# the customer-creation API test commits its customer too - clean it up by name
 		for name in frappe.get_all("Customer", filters={"customer_name": ("like", "_Test Walk In%")}, pluck="name"):
 			frappe.delete_doc("Customer", name, ignore_permissions=True)
@@ -977,6 +982,188 @@ class TestMpesaSettings(PaymentsTestSuite):
 		for pe_name in self._cash_payment_entries(si.name):
 			frappe.get_doc("Payment Entry", pe_name).cancel()
 		frappe.get_doc("Payment Request", retried["payment_request"]).cancel()
+
+	@patch("payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.MpesaConnector")
+	def test_check_payment_status_settles_stuck_prompt_from_query_result(
+		self, mock_connector, mock_stk_push, mock_get_account_balance
+	):
+		from payments.api import check_payment_status, initiate_payment
+
+		mock_stk_push.side_effect = generate_stk_push
+		mock_connector.return_value.stk_push.side_effect = (
+			lambda **kwargs: get_payment_request_response_payload(kwargs["amount"])
+		)
+		set_request(method="POST", base_url="https://pos.example.com")
+		create_mpesa_settings(payment_gateway_name="ChapChap KES", company="ChapChap")
+		si = create_consumer_sales_invoice()
+
+		first = initiate_payment(
+			reference_name=si.name, phone_number="0742665816", gateway="Mpesa-ChapChap KES"
+		)
+		checkout_id = frappe.get_last_doc(
+			"Integration Request", {"integration_request_service": "Mpesa"}
+		).name
+		# the customer completed the prompt but the callback never arrived - Daraja's
+		# query says the push processed successfully
+		mock_connector.return_value.stk_push_query.return_value = {
+			"MerchantRequestID": "8071-27184008-1",
+			"CheckoutRequestID": checkout_id,
+			"ResultCode": 0,
+			"ResultDesc": "The service request has been processed successfully.",
+		}
+
+		# a prompt still within its window is never reconciled - Daraja's verdict
+		# on a live prompt cannot be trusted with a release
+		young = check_payment_status(reference_name=si.name)
+		self.assertEqual(young["status"], "Requested")
+		self.assertFalse(young["settled_now"])
+		self.assertIn("window", young["daraja_result"])
+		mock_connector.return_value.stk_push_query.assert_not_called()
+
+		# once the prompt window has passed, the query settles the stuck request
+		frappe.db.set_value(
+			"Integration Request",
+			checkout_id,
+			"creation",
+			frappe.utils.now_datetime() - timedelta(minutes=10),
+		)
+		result = check_payment_status(reference_name=si.name)
+
+		self.assertEqual(result["payment_request"], first["payment_request"])
+		self.assertTrue(result["settled_now"])
+		self.assertEqual(result["status"], "Paid")
+		# the query response carries no receipt number - only callbacks do
+		self.assertIsNone(result["mpesa_receipt_number"])
+
+		pr = frappe.get_doc("Payment Request", first["payment_request"])
+		self.assertEqual(pr.status, "Paid")
+		self.assertEqual(pr.outstanding_amount, 0)
+
+		si.reload()
+		self.assertEqual(si.status, "Paid")
+		self.assertEqual(si.outstanding_amount, 0)
+
+		# the query settles exactly like the callback would - the consumer Sales
+		# Invoice reference gets its Payment Entry
+		payment_entries = self._payment_entries_against(si.name)
+		self.assertEqual(len(payment_entries), 1)
+
+		integration_request = frappe.get_doc("Integration Request", checkout_id)
+		self.assertEqual(integration_request.status, "Completed")
+		# the settled-via marker tells the two settlement paths apart in the output
+		output = frappe._dict(loads(integration_request.output))
+		self.assertEqual(output["SettledVia"], "stkpushquery")
+
+		# a second poll on the settled request reports it as paid without querying
+		mock_connector.return_value.stk_push_query.reset_mock()
+		again = check_payment_status(reference_name=si.name)
+		self.assertEqual(again["status"], "Paid")
+		self.assertFalse(again["settled_now"])
+		mock_connector.return_value.stk_push_query.assert_not_called()
+
+		# cleanup: cancel the PE first - a live PE trips the PR's cancel guard -
+		# then the request; cancelled records are the tombstone
+		integration_request.delete()
+		frappe.get_doc("Payment Entry", payment_entries[0]).cancel()
+		pr.reload()
+		pr.cancel()
+
+	@patch("payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.MpesaConnector")
+	def test_failed_stk_query_releases_request_for_plain_retry(
+		self, mock_connector, mock_stk_push, mock_get_account_balance
+	):
+		from payments.api import check_payment_status, initiate_payment
+
+		mock_stk_push.side_effect = generate_stk_push
+		mock_connector.return_value.stk_push.side_effect = (
+			lambda **kwargs: get_payment_request_response_payload(kwargs["amount"])
+		)
+		set_request(method="POST", base_url="https://pos.example.com")
+		create_mpesa_settings(payment_gateway_name="ChapChap KES", company="ChapChap")
+		si = create_consumer_sales_invoice()
+
+		first = initiate_payment(
+			reference_name=si.name, phone_number="0742665816", gateway="Mpesa-ChapChap KES"
+		)
+		checkout_id = frappe.get_last_doc(
+			"Integration Request", {"integration_request_service": "Mpesa"}
+		).name
+		# Daraja reports the prompt died on its side - the customer never answered
+		mock_connector.return_value.stk_push_query.return_value = {
+			"MerchantRequestID": "8071-27184008-1",
+			"CheckoutRequestID": checkout_id,
+			"ResultCode": 1032,
+			"ResultDesc": "The user cancelled the transaction",
+		}
+
+		# the query only reconciles a prompt past its window
+		frappe.db.set_value(
+			"Integration Request",
+			checkout_id,
+			"creation",
+			frappe.utils.now_datetime() - timedelta(minutes=10),
+		)
+		result = check_payment_status(reference_name=si.name)
+
+		self.assertFalse(result["settled_now"])
+		self.assertEqual(result["status"], "Cancelled")
+		self.assertEqual(result["daraja_result"], "The user cancelled the transaction")
+		self.assertEqual(frappe.db.get_value("Integration Request", checkout_id, "status"), "Failed")
+		self.assertEqual(
+			frappe.db.get_value("Payment Request", first["payment_request"], ("docstatus", "status")),
+			(2, "Cancelled"),
+		)
+
+		# a plain re-call - no retry flag - now pushes a fresh prompt
+		set_request(method="POST", base_url="https://pos.example.com")
+		again = initiate_payment(
+			reference_name=si.name, phone_number="0742665816", gateway="Mpesa-ChapChap KES"
+		)
+		self.assertFalse(again["reused_existing"])
+		self.assertNotEqual(again["payment_request"], first["payment_request"])
+		self.assertEqual(self._count_mpesa_requests(again["payment_request"]), 1)
+
+	@patch("payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.MpesaConnector")
+	def test_check_payment_status_skips_query_for_settled_requests(
+		self, mock_connector, mock_stk_push, mock_get_account_balance
+	):
+		from payments.api import check_payment_status, initiate_payment
+
+		mock_stk_push.side_effect = generate_stk_push
+		mock_connector.return_value.stk_push.side_effect = (
+			lambda **kwargs: get_payment_request_response_payload(kwargs["amount"])
+		)
+		set_request(method="POST", base_url="https://pos.example.com")
+		create_mpesa_settings(payment_gateway_name="ChapChap KES", company="ChapChap")
+		si = create_consumer_sales_invoice()
+
+		first = initiate_payment(
+			reference_name=si.name, phone_number="0742665816", gateway="Mpesa-ChapChap KES"
+		)
+		checkout_id = frappe.get_last_doc(
+			"Integration Request", {"integration_request_service": "Mpesa"}
+		).name
+		callback_url = urlparse(mock_connector.return_value.stk_push.call_args.kwargs["callback_url"])
+		token = parse_qs(callback_url.query)["token"][0]
+		callback_response = get_payment_callback_payload(
+			Amount=1000, CheckoutRequestID=checkout_id, MpesaReceiptNumber="QRYREC001"
+		)
+		verify_callback(callback_response, token)
+
+		# the request is already settled - the poll must not touch Daraja at all
+		mock_connector.return_value.stk_push_query.reset_mock()
+		result = check_payment_status(reference_name=si.name)
+		self.assertEqual(result["status"], "Paid")
+		self.assertFalse(result["settled_now"])
+		self.assertEqual(result["mpesa_receipt_number"], "QRYREC001")
+		mock_connector.return_value.stk_push_query.assert_not_called()
+
+		# cleanup: cancel the PE first, then the request
+		for pe_name in self._payment_entries_against(si.name):
+			frappe.get_doc("Payment Entry", pe_name).cancel()
+		pr = frappe.get_doc("Payment Request", first["payment_request"])
+		pr.reload()
+		pr.cancel()
 
 	def _count_mpesa_requests(self, payment_request):
 		return frappe.db.count(

@@ -241,7 +241,8 @@ Request → Paid, cashier notified in real time.
   the company explicitly.
 - A customer who never completes the STK prompt used to leave the Payment
   Request stuck in `Requested`; that gap is closed on M-Pesa — a failure
-  callback releases the stuck request, and a `retry: true` re-push covers the
-  case where the callback never lands (see `mpesa_rest_api.md` § "Retrying
-  failed payments"). Airtel's async-notification flow will need the same
-  treatment.
+  callback releases the stuck request, a `retry: true` re-push covers the
+  case where the callback never lands, and `check_payment_status` actively
+  queries Daraja (STK Push Query) to settle or release a stuck prompt without
+  a re-push (see `mpesa_rest_api.md` § "Retrying failed payments" and §3a).
+  Airtel's async-notification flow will need the same treatment.

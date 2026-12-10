@@ -14,6 +14,8 @@ from pydantic import BaseModel
 
 from payments.payment_gateways.doctype.mpesa_settings.mpesa_settings import (
 	ensure_walk_in_customer_for_company,
+	query_stk_push_status,
+	reconcile_stk_query_result,
 )
 from payments.utils import erpnext_app_import_guard
 
@@ -48,6 +50,19 @@ class PaymentStatusResponse(BaseModel):
 	reference_doctype: str
 	reference_name: str
 	mpesa_receipt_number: str | None = None
+
+
+class PaymentCheckResponse(BaseModel):
+	payment_request: str
+	status: str
+	amount: float
+	currency: str
+	gateway: str
+	reference_doctype: str
+	reference_name: str
+	mpesa_receipt_number: str | None = None
+	settled_now: bool = False
+	daraja_result: str | None = None
 
 
 class PhoneNumberResponse(BaseModel):
@@ -447,6 +462,59 @@ def payment_status(payment_request=None, reference_name=None):
 		"reference_name": pr.reference_name,
 		"mpesa_receipt_number": receipt,
 	}
+
+
+@frappe.whitelist()
+@api_response(PaymentCheckResponse)
+def check_payment_status(reference_name=None, payment_request=None):
+	if not (reference_name or "").strip() and not (payment_request or "").strip():
+		frappe.throw(_("Provide payment_request or reference_name"))
+
+	response = frappe._dict(payment_status(payment_request=payment_request, reference_name=reference_name))
+	response.settled_now = False
+	response.daraja_result = None
+
+	if response.status != "Requested":
+		return response
+
+	# the stuck prompt is the latest push still awaiting a callback for this request
+	pending = frappe.get_all(
+		"Integration Request",
+		filters={
+			"reference_doctype": "Payment Request",
+			"reference_docname": response.payment_request,
+			"status": "Queued",
+		},
+		fields=["name", "creation"],
+		order_by="creation desc",
+	)
+	if not pending:
+		response.daraja_result = "No pending M-Pesa request to check"
+		return response
+
+	# a prompt younger than the window may still be answerable on the phone, and
+	# Daraja's verdict on a live prompt cannot be trusted with a release - never
+	# reconcile one yet, the same rule the retry flag applies
+	if not is_stk_prompt_stale(pending[0].creation):
+		response.daraja_result = "The STK prompt is still within its window - poll again shortly"
+		return response
+
+	checkout_request_id = pending[0].name
+	query_response = query_stk_push_status(
+		payment_gateway=response.gateway, checkout_request_id=checkout_request_id
+	)
+	result = reconcile_stk_query_result(
+		frappe.get_doc("Integration Request", checkout_request_id), query_response
+	)
+
+	response.status = result.status or response.status
+	response.settled_now = bool(result.settled)
+	response.daraja_result = result.result_desc or None
+	if response.settled_now:
+		response.mpesa_receipt_number = payment_status(payment_request=response.payment_request)[
+			"mpesa_receipt_number"
+		]
+	return response
 
 
 @frappe.whitelist()
