@@ -487,19 +487,61 @@ def create_mode_of_payment(gateway, payment_type="General", company=None):
 		return mode_of_payment
 
 
+def ensure_walk_in_customer_for_company(company):
+	"""Get or create the company's single Walk In customer - the default billing party
+	for anonymous (walk-in) sales that have no known customer.
+
+	Idempotent per company: the unique `walk_in_company` field on Customer is the anchor,
+	so repeated calls always return the same customer and never stack duplicates. The
+	customer name is derived from Company.abbr, which is not unique across companies -
+	two companies sharing an abbr would otherwise collide on the same name.
+	"""
+	if not company:
+		return None
+
+	abbr = frappe.db.get_value("Company", company, "abbr")
+	if not abbr:
+		frappe.throw(
+			_("Company {0} has no abbreviation - set it before billing walk-in customers").format(
+				frappe.bold(company)
+			)
+		)
+
+	existing = frappe.db.get_value("Customer", {"walk_in_company": company}, "name")
+	if existing:
+		return existing
+
+	customer = frappe.get_doc(
+		{
+			"doctype": "Customer",
+			"customer_name": f"Walk In - {abbr}",
+			"customer_type": "Individual",
+			"walk_in_company": company,
+		}
+	)
+	customer.insert(ignore_permissions=True)
+	return customer.name
+
+
 def ensure_pos_profile_for_company(company, mode_of_payment):
 	"""Create the company's M-Pesa POS Profile, or add the mode of payment to an existing one.
 
 	Idempotent: repeated saves never duplicate the profile or its payment method, and an
 	existing profile is never overwritten - only extended when the mode of payment is missing.
+	The profile's default customer is the company's Walk In customer, created on demand.
 	"""
 	if not company:
 		return
 
 	profile_name = f"{company} M-Pesa"
+	walk_in_customer = ensure_walk_in_customer_for_company(company)
 
 	if frappe.db.exists("POS Profile", profile_name):
 		profile = frappe.get_doc("POS Profile", profile_name)
+		if walk_in_customer and not profile.customer:
+			# backfill the default customer on profiles created before walk-ins existed
+			profile.customer = walk_in_customer
+			profile.save(ignore_permissions=True)
 		if not any(row.mode_of_payment == mode_of_payment for row in profile.payments):
 			has_default = any(row.default for row in profile.payments)
 			profile.append(
@@ -556,6 +598,7 @@ def ensure_pos_profile_for_company(company, mode_of_payment):
 			"doctype": "POS Profile",
 			"name": profile_name,
 			"company": company,
+			"customer": walk_in_customer,
 			"warehouse": warehouse,
 			"currency": company_defaults.default_currency,
 			"income_account": company_defaults.default_income_account,

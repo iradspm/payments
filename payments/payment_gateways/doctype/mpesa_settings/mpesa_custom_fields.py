@@ -25,6 +25,26 @@ def create_custom_pos_fields():
 	if not frappe.get_meta("POS Invoice").has_field("request_for_payment"):
 		create_custom_fields(pos_field)
 
+	# the walk-in customer is the company's default billing party for anonymous sales;
+	# walk_in_company is the idempotency anchor - unique per company, so repeated calls
+	# never stack a second walk-in customer (Customer.name alone cannot guarantee it:
+	# the name is derived from Company.abbr, which is not unique across companies)
+	customer_field = {
+		"Customer": [
+			{
+				"fieldname": "walk_in_company",
+				"label": "Walk In Company",
+				"fieldtype": "Link",
+				"options": "Company",
+				"unique": 1,
+				"hidden": 1,
+				"insert_after": "represents_company",
+			}
+		]
+	}
+	if not frappe.get_meta("Customer").has_field("walk_in_company"):
+		create_custom_fields(customer_field)
+
 	record_dict = [
 		{
 			"doctype": "POS Field",
