@@ -12,6 +12,10 @@ from frappe import _
 from frappe.utils import flt, strip_html
 from pydantic import BaseModel
 
+from payments.payment_gateways.doctype.mpesa_settings.mpesa_settings import (
+	ensure_walk_in_customer_for_company,
+)
+
 # Customer-payable reference documents - a subset of ERPNext's
 # ALLOWED_DOCTYPES_FOR_PAYMENT_REQUEST that makes sense for inward payments.
 CONSUMER_REFERENCE_DOCTYPES = ("Sales Order", "Sales Invoice", "POS Invoice")
@@ -76,6 +80,13 @@ class CreateInvoiceResponse(BaseModel):
 	amount: float
 	currency: str
 	status: str
+
+
+class CreateCustomerResponse(BaseModel):
+	customer: str
+	customer_name: str
+	company: str
+	created: bool
 
 
 class ApiError(BaseModel):
@@ -206,7 +217,8 @@ def initiate_payment(reference_name, phone_number, amount=None, gateway=None):
 @api_response(CreateInvoiceResponse)
 def create_invoice(company=None, item_code=None, customer=None, amount=None):
 	"""Create and submit a Sales Invoice so the pay loop can be exercised end to
-	end over REST. The caller supplies the company, item and customer to bill.
+	end over REST. The caller supplies the company and item to bill; the customer
+	is optional and defaults to the company's Walk In customer for anonymous sales.
 	"""
 	if not (company or "").strip():
 		frappe.throw(_("company is required"))
@@ -224,11 +236,14 @@ def create_invoice(company=None, item_code=None, customer=None, amount=None):
 	if amount <= 0:
 		frappe.throw(_("Amount must be greater than 0"))
 
-	if not (customer or "").strip():
-		frappe.throw(_("customer is required"))
-	customer = customer.strip()
-	if not frappe.db.exists("Customer", customer):
-		frappe.throw(_("Customer {0} does not exist").format(frappe.bold(customer)))
+	if (customer or "").strip():
+		customer = customer.strip()
+		if not frappe.db.exists("Customer", customer):
+			frappe.throw(_("Customer {0} does not exist").format(frappe.bold(customer)))
+	else:
+		# no known customer - bill the company's Walk In customer, the same default
+		# the company's POS Profile carries (created on demand, idempotent per company)
+		customer = ensure_walk_in_customer_for_company(company)
 
 	income_account = frappe.db.get_value("Company", company, "default_income_account")
 	if not income_account:
@@ -289,6 +304,50 @@ def create_invoice(company=None, item_code=None, customer=None, amount=None):
 		"amount": invoice.grand_total,
 		"currency": invoice.currency,
 		"status": invoice.status,
+	}
+
+
+@frappe.whitelist(methods=["POST"])
+@api_response(CreateCustomerResponse)
+def create_customer(customer_name=None, company=None):
+	"""Create a customer, or return the existing one when it already exists.
+
+	Idempotent on customer_name (globally unique in ERPNext): a repeat call with
+	the same name returns the existing customer with created=False instead of
+	stacking a duplicate. `company` is optional and only validated - the customer
+	is not stamped with it, so this endpoint never interferes with a company's
+	Walk In customer (which alone carries the unique walk_in_company anchor).
+	"""
+	if not (customer_name or "").strip():
+		frappe.throw(_("customer_name is required"))
+	customer_name = customer_name.strip()
+
+	company = (company or "").strip()
+	if company and not frappe.db.exists("Company", company):
+		frappe.throw(_("Company {0} does not exist").format(frappe.bold(company)))
+
+	existing = frappe.db.get_value("Customer", {"customer_name": customer_name}, "name")
+	if existing:
+		return {
+			"customer": existing,
+			"customer_name": customer_name,
+			"company": company,
+			"created": False,
+		}
+
+	customer = frappe.get_doc(
+		{
+			"doctype": "Customer",
+			"customer_name": customer_name,
+			"customer_type": "Individual",
+		}
+	)
+	customer.insert(ignore_permissions=True)
+	return {
+		"customer": customer.name,
+		"customer_name": customer.customer_name,
+		"company": company,
+		"created": True,
 	}
 
 

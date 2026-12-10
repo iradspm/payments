@@ -13,7 +13,8 @@ Three endpoints:
 
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/api/method/payments.api.create_invoice` | POST | Create + submit an invoice for a company, item and customer |
+| `/api/method/payments.api.create_invoice` | POST | Create + submit an invoice for a company and item (customer optional — defaults to the company's Walk In customer) |
+| `/api/method/payments.api.create_customer` | POST | Create a customer, or return the existing one (idempotent on name) |
 | `/api/method/payments.api.initiate_payment` | POST | Start a payment — sends the STK prompt |
 | `/api/method/payments.api.payment_status` | GET/POST | Poll the payment status |
 
@@ -73,9 +74,11 @@ Content-Type: application/json
 `POST /api/method/payments.api.create_invoice`
 
 Creates and submits a Sales Invoice so the pay loop can be exercised end to
-end without desk access. The company, the item being billed, and the customer
-must all already exist — the endpoint validates each and returns a specific
-error naming the one that is missing.
+end without desk access. The company and the item being billed must already
+exist — the endpoint validates each and returns a specific error naming the
+one that is missing. The customer is **optional**: when omitted, the invoice
+is billed to the company's **Walk In customer** (see §1a), so a walk-in sale
+with no known customer is a one-call flow.
 
 ```bash
 curl -X POST http://localhost:8001/api/method/payments.api.create_invoice \
@@ -84,11 +87,20 @@ curl -X POST http://localhost:8001/api/method/payments.api.create_invoice \
   -d '{"company": "ChapChap", "item_code": "ChapChap Service", "customer": "Prestiga-Biz", "amount": 250}'
 ```
 
+Bill a walk-in customer (no `customer` passed):
+
+```bash
+curl -X POST http://localhost:8001/api/method/payments.api.create_invoice \
+  -H "Authorization: token <api_key>:<api_secret>" \
+  -H "Content-Type: application/json" \
+  -d '{"company": "ChapChap", "item_code": "ChapChap Service", "amount": 250}'
+```
+
 | Parameter | Required | Notes |
 |---|---|---|
 | `company` | yes | Must exist. Its Mpesa Settings must be saved first (see prerequisites). |
 | `item_code` | yes | Item to bill; must exist. |
-| `customer` | yes | Must exist; no customer is auto-created. |
+| `customer` | no | Must exist when supplied. Omit to bill the company's Walk In customer (§1a). |
 | `amount` | no | Defaults to 100. Must be > 0. |
 
 Response:
@@ -110,6 +122,66 @@ The returned `invoice` name feeds straight into `initiate_payment` as
 `reference_name`. The company's default income account is used for the line;
 companies without a chart of accounts get a `Sales` income account created
 under their Income root.
+
+---
+
+## 1a. Walk In customers (anonymous sales)
+
+A walk-in customer is one you do not know — a retail sale with no named party.
+Each company has **exactly one** Walk In customer, named `Walk In - <Company
+Abbr>`, created automatically the first time the company's M-Pesa POS Profile
+is ensured (i.e. on the first Mpesa Settings save, or via the migrate patch).
+It is the POS Profile's default customer, and `create_invoice` falls back to
+it when no `customer` is passed.
+
+- **Idempotent per company.** The Walk In customer is anchored by a unique
+  `walk_in_company` field on Customer, so repeated calls never stack a second
+  one — even if two companies share the same `abbr` (which is not unique).
+- The field is hidden and internal; you do not pass it. It exists only so the
+  "one per company" guarantee holds at the database level.
+
+If you need to register a **named** customer instead (e.g. a walk-in who later
+gives their name, or a business customer), use `create_customer` (§1b) and pass
+that customer to `create_invoice`.
+
+---
+
+## 1b. Create a customer
+
+`POST /api/method/payments.api.create_customer`
+
+Creates a customer, or returns the existing one when a customer with that name
+already exists. **Idempotent on `customer_name`** (globally unique in ERPNext):
+a repeat call returns the existing customer with `created: false` instead of
+stacking a duplicate.
+
+```bash
+curl -X POST http://localhost:8001/api/method/payments.api.create_customer \
+  -H "Authorization: token <api_key>:<api_secret>" \
+  -H "Content-Type: application/json" \
+  -d '{"customer_name": "Jane Wanjiru", "company": "ChapChap"}'
+```
+
+| Parameter | Required | Notes |
+|---|---|---|
+| `customer_name` | yes | The customer's name. Must be unique across the site. |
+| `company` | no | Validated only — the customer is **not** stamped with it, so this never interferes with a company's Walk In customer. |
+
+Response:
+
+```json
+{
+  "message": {
+    "customer": "CUST-00042",
+    "customer_name": "Jane Wanjiru",
+    "company": "ChapChap",
+    "created": true
+  }
+}
+```
+
+`created: false` means the customer already existed under that name — the
+existing `customer` is returned so you can use it immediately.
 
 ---
 
@@ -282,8 +354,9 @@ Request to `Paid`.
 ## What happens under the hood (for context)
 
 ```
-create_invoice(company, item_code, customer, amount?)
-  → validates company, item and customer exist
+create_invoice(company, item_code, customer?, amount?)
+  → validates company and item exist; customer optional
+  → no customer → bills the company's Walk In customer (created on demand, idempotent)
   → creates + submits a Sales Invoice for the company
   → returns the invoice name for initiate_payment
 

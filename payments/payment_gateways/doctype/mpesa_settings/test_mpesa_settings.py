@@ -17,6 +17,8 @@ from frappe.utils import set_request
 from payments.callback import mpesa_balance_callback, mpesa_stk_callback
 from payments.payment_gateways.doctype.mpesa_settings.mpesa_settings import (
 	create_mode_of_payment,
+	ensure_pos_profile_for_company,
+	ensure_walk_in_customer_for_company,
 	generate_stk_push,
 	get_account_balance,
 	process_balance_info,
@@ -106,11 +108,82 @@ class TestMpesaSettings(PaymentsTestSuite):
 		frappe.db.delete("POS Field", {"parent": "POS Settings", "fieldname": "request_for_payment"})
 		# put back the site's real POS Profiles that make_pos_profile() blanket-deleted
 		self._restore_pos_profiles()
+		# the walk-in customers are created by Mpesa Settings.on_update, which commits -
+		# they survive the per-test rollback, so delete the ones this module created
+		for company in ("Wind Power LLC", "ChapChap"):
+			name = frappe.db.get_value("Customer", {"walk_in_company": company}, "name")
+			if name:
+				frappe.delete_doc("Customer", name, ignore_permissions=True)
+		# the customer-creation API test commits its customer too - clean it up by name
+		for name in frappe.get_all("Customer", filters={"customer_name": ("like", "_Test Walk In%")}, pluck="name"):
+			frappe.delete_doc("Customer", name, ignore_permissions=True)
+		frappe.db.commit()
 
 	def test_creation_of_payment_gateway(self, mock_stk_push, mock_get_account_balance):
 		mode_of_payment = create_mode_of_payment("Mpesa-_Test", payment_type="Phone")
 		self.assertTrue(frappe.db.exists("Payment Gateway Account", {"parent": "Mpesa-_Test"}))
 		self.assertEqual(mode_of_payment.type, "Phone")
+
+	def test_walk_in_customer_is_idempotent_per_company(self, mock_stk_push, mock_get_account_balance):
+		# setUp's make_pos_profile() blanket-deletes every POS Profile, so recreate the
+		# company's M-Pesa profile through the function under test rather than rely on it
+		ensure_pos_profile_for_company("Wind Power LLC", "Mpesa-_Test")
+
+		customer = ensure_walk_in_customer_for_company("Wind Power LLC")
+		self.assertTrue(customer)
+
+		# a repeat call returns the same customer instead of stacking a duplicate
+		again = ensure_walk_in_customer_for_company("Wind Power LLC")
+		self.assertEqual(again, customer)
+		self.assertEqual(
+			frappe.get_all("Customer", filters={"walk_in_company": "Wind Power LLC"}, pluck="name"),
+			[customer],
+		)
+
+		# the company's M-Pesa POS Profile carries the walk-in customer as its default
+		profile = frappe.get_doc("POS Profile", "Wind Power LLC M-Pesa")
+		self.assertEqual(profile.customer, customer)
+
+	def test_walk_in_customer_name_uses_company_abbr(self, mock_stk_push, mock_get_account_balance):
+		customer = ensure_walk_in_customer_for_company("Wind Power LLC")
+		abbr = frappe.db.get_value("Company", "Wind Power LLC", "abbr")
+		self.assertEqual(frappe.db.get_value("Customer", customer, "customer_name"), f"Walk In - {abbr}")
+
+	def test_create_invoice_without_customer_bills_walk_in(self, mock_stk_push, mock_get_account_balance):
+		from payments.api import create_invoice
+
+		walk_in = ensure_walk_in_customer_for_company("Wind Power LLC")
+		item = "_Test Item"
+
+		# no customer supplied - the invoice must bill the company's Walk In customer
+		result = create_invoice(company="Wind Power LLC", item_code=item)
+		self.assertEqual(result["customer"], walk_in)
+		self.assertEqual(frappe.db.get_value("Sales Invoice", result["invoice"], "customer"), walk_in)
+
+		# the submitted invoice commits; best-effort cleanup so the test leaves no trace,
+		# but a GL-linked invoice cannot be cancelled - that residue is harmless
+		try:
+			invoice = frappe.get_doc("Sales Invoice", result["invoice"])
+			invoice.cancel()
+			invoice.delete()
+			frappe.db.commit()
+		except frappe.LinkExistsError:
+			pass
+
+	def test_create_customer_is_idempotent(self, mock_stk_push, mock_get_account_balance):
+		from payments.api import create_customer
+
+		name = "_Test Walk In Customer API"
+		first = create_customer(customer_name=name, company="Wind Power LLC")
+		self.assertTrue(first["created"])
+
+		# a repeat call returns the existing customer instead of stacking a duplicate
+		second = create_customer(customer_name=name, company="Wind Power LLC")
+		self.assertFalse(second["created"])
+		self.assertEqual(second["customer"], first["customer"])
+		self.assertEqual(
+			frappe.get_all("Customer", filters={"customer_name": name}, pluck="name"), [first["customer"]]
+		)
 
 	@patch("payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.MpesaConnector")
 	def test_callback_url_carries_token(self, mock_connector, mock_stk_push, mock_get_account_balance):
