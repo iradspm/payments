@@ -15,10 +15,15 @@ from pydantic import BaseModel
 from payments.payment_gateways.doctype.mpesa_settings.mpesa_settings import (
 	ensure_walk_in_customer_for_company,
 )
+from payments.utils import erpnext_app_import_guard
 
 # Customer-payable reference documents - a subset of ERPNext's
 # ALLOWED_DOCTYPES_FOR_PAYMENT_REQUEST that makes sense for inward payments.
 CONSUMER_REFERENCE_DOCTYPES = ("Sales Order", "Sales Invoice", "POS Invoice")
+
+# Daraja's STK prompt expires after ~60s; the buffer covers callback delivery
+# delay so a retry never double-pushes while a prompt is still answerable.
+STK_PROMPT_STALE_SECONDS = 120
 
 
 class InitiatePaymentResponse(BaseModel):
@@ -31,6 +36,7 @@ class InitiatePaymentResponse(BaseModel):
 	gateway: str
 	reference: str
 	reused_existing: bool
+	cash_amount: float = 0.0
 
 
 class PaymentStatusResponse(BaseModel):
@@ -132,18 +138,27 @@ def api_response(response_model):
 
 @frappe.whitelist(methods=["POST"])
 @api_response(InitiatePaymentResponse)
-def initiate_payment(reference_name, phone_number, amount=None, gateway=None):
+def initiate_payment(reference_name, phone_number, amount=None, gateway=None, retry=None, cash_amount=None):
 	if not (reference_name or "").strip():
 		frappe.throw(_("reference_name is required"))
 	if not (phone_number or "").strip():
 		frappe.throw(_("phone_number is required"))
+	if amount not in (None, "") and flt(amount) <= 0:
+		frappe.throw(_("Amount must be greater than 0"))
+	if cash_amount not in (None, "") and flt(cash_amount) < 0:
+		frappe.throw(_("cash_amount cannot be negative"))
 
 	phone = normalize_phone_number(phone_number).phone_number
 	reference = resolve_reference(reference_name.strip())
 
-	amount = flt(amount) if amount not in (None, "") else flt(reference.grand_total)
-	if amount <= 0:
-		frappe.throw(_("Amount must be greater than 0"))
+	# the ceiling no payment may exceed is what is still owed on the reference -
+	# defaulting to it, and capping an explicit amount at it, stops a partially
+	# paid document from being billed its full grand total again
+	outstanding = get_reference_outstanding(reference)
+	total = flt(amount) if amount not in (None, "") else outstanding
+	if total > outstanding:
+		total = outstanding
+	cash_amount = flt(cash_amount) if cash_amount not in (None, "") else 0.0
 
 	account = resolve_gateway_account(reference.company, gateway)
 
@@ -151,18 +166,39 @@ def initiate_payment(reference_name, phone_number, amount=None, gateway=None):
 		reference.reference_doctype, reference.name, account.payment_account
 	)
 	if existing:
-		# never stack duplicate requests for the same reference + account
-		return {
-			"success": True,
-			"payment_request": existing.name,
-			"status": existing.status,
-			"amount": amount,
-			"currency": existing.currency,
-			"phone_number": phone,
-			"gateway": existing.gateway,
-			"reference": f"{existing.reference_doctype} {existing.reference_name}",
-			"reused_existing": True,
-		}
+		# a failed prompt whose failure callback never landed leaves the request stuck
+		# in Requested; retry=True cancels it once the prompt window has passed so the
+		# fresh request below re-pushes. Paid requests and live prompts are never re-pushed.
+		if not (retry and existing.status == "Requested" and is_stk_prompt_stale(existing.creation)):
+			# never stack duplicate requests for the same reference + account
+			return {
+				"success": True,
+				"payment_request": existing.name,
+				"status": existing.status,
+				"amount": total,
+				"currency": existing.currency,
+				"phone_number": phone,
+				"gateway": existing.gateway,
+				"reference": f"{existing.reference_doctype} {existing.reference_name}",
+				"reused_existing": True,
+				# the cash portion is booked only when a fresh request is created
+				"cash_amount": 0.0,
+			}
+		frappe.get_doc("Payment Request", existing.name).cancel()
+		if cash_amount > 0 and is_cash_payment_booked(reference.reference_doctype, reference.name):
+			# the original attempt already booked the cash portion and the outstanding
+			# it left is what this re-push collects - never book the same cash twice
+			cash_amount = 0.0
+
+	if total <= 0:
+		frappe.throw(_("Amount must be greater than 0"))
+	mpesa_amount = flt(total - cash_amount)
+	if mpesa_amount <= 0:
+		frappe.throw(
+			_(
+				"cash_amount ({0}) leaves nothing to collect via M-Pesa - the total for this payment is {1}"
+			).format(cash_amount, total)
+		)
 
 	pr = frappe.get_doc(
 		{
@@ -174,7 +210,7 @@ def initiate_payment(reference_name, phone_number, amount=None, gateway=None):
 			"party_type": "Customer",
 			"party": reference.customer,
 			"currency": reference.currency,
-			"grand_total": amount,
+			"grand_total": mpesa_amount,
 			"payment_gateway": account.gateway,
 			"payment_account": account.payment_account,
 			"payment_channel": "Phone",
@@ -185,11 +221,23 @@ def initiate_payment(reference_name, phone_number, amount=None, gateway=None):
 		}
 	)
 	pr.insert()
-	# submitting runs before_submit -> request_phone_payment -> the STK push;
-	# a gateway failure surfaces here with its exact error message
+	cash_payment_entry = None
 	try:
+		# the cash portion is booked before the prompt goes out: a gateway rejection
+		# below cancels it again, so a retry never books the same cash twice
+		if cash_amount > 0:
+			cash_payment_entry = book_cash_payment(
+				reference.reference_doctype, reference.name, reference.company, cash_amount
+			)
+		# submitting runs before_submit -> request_phone_payment -> the STK push;
+		# a gateway failure surfaces here with its exact error message
 		pr.submit()
 	except Exception:
+		if cash_payment_entry:
+			try:
+				cash_payment_entry.cancel()
+			except Exception:
+				frappe.log_error("Could not cancel the cash payment entry after gateway error")
 		# the gateway rejected the request before any prompt went out, so drop
 		# the draft - retries must not stack up dead payment requests. A failed
 		# cleanup must not mask the gateway's error message.
@@ -204,12 +252,13 @@ def initiate_payment(reference_name, phone_number, amount=None, gateway=None):
 		"success": True,
 		"payment_request": pr.name,
 		"status": pr.status,
-		"amount": amount,
+		"amount": mpesa_amount,
 		"currency": pr.currency,
 		"phone_number": phone,
 		"gateway": pr.payment_gateway,
 		"reference": f"{pr.reference_doctype} {pr.reference_name}",
 		"reused_existing": False,
+		"cash_amount": cash_amount,
 	}
 
 
@@ -414,6 +463,104 @@ def normalize_phone_number(phone_number):
 	return frappe._dict(phone_number=phone)
 
 
+def is_stk_prompt_stale(creation, stale_seconds=STK_PROMPT_STALE_SECONDS):
+	"""True when the STK prompt started long enough ago that it can no longer be live.
+
+	Used by initiate_payment's retry flag so a re-push never overlaps a live prompt:
+	the prompt expires on the phone after ~60s, plus a buffer for callback delay.
+	A missing creation is treated as not stale - without a timestamp there is no
+	proof the prompt expired, so the request is left alone.
+	"""
+	if not creation:
+		return False
+	age = (frappe.utils.now_datetime() - frappe.utils.get_datetime(creation)).total_seconds()
+	return age > stale_seconds
+
+
+def get_reference_outstanding(reference):
+	"""What is still owed on the reference document - the ceiling no payment through
+	this API may exceed. Doctypes without an outstanding_amount field (Sales Order)
+	fall back to their grand total; the payment request's own validation re-checks it.
+	"""
+	if frappe.get_meta(reference.reference_doctype).has_field("outstanding_amount"):
+		outstanding = frappe.db.get_value(reference.reference_doctype, reference.name, "outstanding_amount")
+		if outstanding is not None:
+			return flt(outstanding)
+	return flt(reference.grand_total)
+
+
+def is_cash_payment_booked(reference_doctype, reference_name):
+	"""True when a submitted cash Payment Entry already references the document.
+
+	A retry re-push must not book the cash portion a second time - the outstanding
+	it already reduced is what the fresh M-Pesa request collects.
+	"""
+	cash_mode_of_payment = frappe.db.get_value("Mode of Payment", {"type": "Cash"}, "name")
+	if not cash_mode_of_payment:
+		return False
+	parents = frappe.get_all(
+		"Payment Entry Reference",
+		filters={"reference_doctype": reference_doctype, "reference_name": reference_name},
+		pluck="parent",
+	)
+	if not parents:
+		return False
+	return bool(
+		frappe.db.exists(
+			"Payment Entry",
+			{"name": ("in", parents), "docstatus": 1, "mode_of_payment": cash_mode_of_payment},
+		)
+	)
+
+
+def book_cash_payment(reference_doctype, reference_name, company, amount):
+	"""Book the cash half of a split payment as a submitted Payment Entry, so the
+	reference's outstanding drops before the M-Pesa request covers the remainder.
+	Runs as Administrator like the gateway settlement - the consumer caller needs
+	no accounting rights for it.
+	"""
+	with erpnext_app_import_guard():
+		from erpnext.accounts.default_accounts import CASH, get_default_account
+		from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
+		from erpnext.accounts.doctype.payment_request.payment_request import run_as_administrator
+
+	cash_account = get_default_account(company, CASH)
+	if not cash_account:
+		frappe.throw(
+			_("Company {0} has no default cash account to book the cash portion into").format(
+				frappe.bold(company)
+			)
+		)
+	cash_mode_of_payment = frappe.db.get_value("Mode of Payment", {"type": "Cash"}, "name")
+	if not cash_mode_of_payment:
+		frappe.throw(_("No Cash mode of payment is configured on this site"))
+
+	with run_as_administrator():
+		payment_entry = get_payment_entry(
+			reference_doctype,
+			reference_name,
+			party_amount=amount,
+			bank_account=cash_account,
+			party_type="Customer",
+			payment_type="Receive",
+		)
+		payment_entry.mode_of_payment = cash_mode_of_payment
+		payment_entry.remarks = _("Cash portion of a split payment against {0} {1}").format(
+			reference_doctype, reference_name
+		)
+		payment_entry.insert(ignore_permissions=True)
+		try:
+			payment_entry.submit()
+		except Exception:
+			# a draft left behind would stack up on retries, like a dead payment request
+			try:
+				payment_entry.delete(ignore_permissions=True)
+			except Exception:
+				frappe.log_error("Could not delete draft cash payment entry after gateway error")
+			raise
+	return payment_entry
+
+
 @frappe.whitelist()
 @api_response(ReferenceResponse)
 def resolve_reference(reference_name):
@@ -545,4 +692,5 @@ def find_settled_or_open_payment_request(reference_doctype, reference_name, paym
 		gateway=rows[0].payment_gateway,
 		reference_doctype=rows[0].reference_doctype,
 		reference_name=rows[0].reference_name,
+		creation=rows[0].creation,
 	)

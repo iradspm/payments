@@ -1,6 +1,7 @@
 # Copyright (c) 2020, Frappe Technologies Pvt. Ltd. and Contributors
 # See license.txt
 
+from datetime import timedelta
 from json import dumps
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
@@ -727,6 +728,298 @@ class TestMpesaSettings(PaymentsTestSuite):
 		frappe.get_doc("Payment Entry", payment_entries[0]).cancel()
 		pr.reload()
 		pr.cancel()
+
+	@patch("payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.MpesaConnector")
+	def test_initiate_payment_reuses_live_prompt_then_retries_stale_one(
+		self, mock_connector, mock_stk_push, mock_get_account_balance
+	):
+		from payments.api import initiate_payment
+
+		mock_stk_push.side_effect = generate_stk_push
+		mock_connector.return_value.stk_push.side_effect = (
+			lambda **kwargs: get_payment_request_response_payload(kwargs["amount"])
+		)
+		set_request(method="POST", base_url="https://pos.example.com")
+		create_mpesa_settings(payment_gateway_name="ChapChap KES", company="ChapChap")
+		si = create_consumer_sales_invoice()
+
+		first = initiate_payment(
+			reference_name=si.name, phone_number="0742665816", gateway="Mpesa-ChapChap KES"
+		)
+		self.assertFalse(first["reused_existing"])
+		self.assertEqual(first["status"], "Requested")
+		self.assertEqual(first["amount"], 1000)
+		self.assertEqual(first["cash_amount"], 0.0)
+
+		# a live prompt is never double-pushed: an immediate re-call reuses the request
+		again = initiate_payment(
+			reference_name=si.name, phone_number="0742665816", gateway="Mpesa-ChapChap KES"
+		)
+		self.assertTrue(again["reused_existing"])
+		self.assertEqual(again["payment_request"], first["payment_request"])
+		self.assertEqual(self._count_mpesa_requests(first["payment_request"]), 1)
+
+		# once the prompt window has passed, retry=True cancels the stuck request
+		# and a fresh one - with a new STK push - is created in the same call
+		frappe.db.set_value(
+			"Payment Request",
+			first["payment_request"],
+			"creation",
+			frappe.utils.now_datetime() - timedelta(minutes=10),
+		)
+		retried = initiate_payment(
+			reference_name=si.name, phone_number="0742665816", gateway="Mpesa-ChapChap KES", retry=True
+		)
+		self.assertFalse(retried["reused_existing"])
+		self.assertNotEqual(retried["payment_request"], first["payment_request"])
+		self.assertEqual(
+			frappe.db.get_value("Payment Request", first["payment_request"], ("docstatus", "status")),
+			(2, "Cancelled"),
+		)
+		self.assertEqual(self._count_mpesa_requests(retried["payment_request"]), 1)
+
+	@patch("payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.MpesaConnector")
+	def test_failed_stk_callback_releases_payment_request_for_plain_retry(
+		self, mock_connector, mock_stk_push, mock_get_account_balance
+	):
+		from payments.api import initiate_payment
+
+		mock_stk_push.side_effect = generate_stk_push
+		mock_connector.return_value.stk_push.side_effect = (
+			lambda **kwargs: get_payment_request_response_payload(kwargs["amount"])
+		)
+		set_request(method="POST", base_url="https://pos.example.com")
+		create_mpesa_settings(payment_gateway_name="ChapChap KES", company="ChapChap")
+		si = create_consumer_sales_invoice()
+
+		first = initiate_payment(
+			reference_name=si.name, phone_number="0742665816", gateway="Mpesa-ChapChap KES"
+		)
+		checkout_id = frappe.get_last_doc(
+			"Integration Request", {"integration_request_service": "Mpesa"}
+		).name
+		callback_url = urlparse(mock_connector.return_value.stk_push.call_args.kwargs["callback_url"])
+		token = parse_qs(callback_url.query)["token"][0]
+
+		# the customer cancelled on the phone - Daraja's non-zero ResultCode lands
+		# as a failure callback and the stuck request is released with it
+		callback_response = get_payment_callback_payload(CheckoutRequestID=checkout_id)
+		callback_response["Body"]["stkCallback"]["ResultCode"] = 1032
+		callback_response["Body"]["stkCallback"]["ResultDesc"] = "The user cancelled the transaction"
+		verify_callback(callback_response, token)
+
+		self.assertEqual(frappe.db.get_value("Integration Request", checkout_id, "status"), "Failed")
+		self.assertEqual(
+			frappe.db.get_value("Payment Request", first["payment_request"], ("docstatus", "status")),
+			(2, "Cancelled"),
+		)
+
+		# a plain re-call - no retry flag, no desk rights - now pushes a fresh prompt
+		set_request(method="POST", base_url="https://pos.example.com")
+		again = initiate_payment(
+			reference_name=si.name, phone_number="0742665816", gateway="Mpesa-ChapChap KES"
+		)
+		self.assertFalse(again["reused_existing"])
+		self.assertNotEqual(again["payment_request"], first["payment_request"])
+		self.assertEqual(self._count_mpesa_requests(again["payment_request"]), 1)
+
+	@patch("payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.MpesaConnector")
+	def test_split_cash_and_mpesa_books_cash_and_pushes_remainder(
+		self, mock_connector, mock_stk_push, mock_get_account_balance
+	):
+		from payments.api import initiate_payment
+
+		mock_stk_push.side_effect = generate_stk_push
+		mock_connector.return_value.stk_push.side_effect = (
+			lambda **kwargs: get_payment_request_response_payload(kwargs["amount"])
+		)
+		set_request(method="POST", base_url="https://pos.example.com")
+		create_mpesa_settings(payment_gateway_name="ChapChap KES", company="ChapChap")
+		si = create_consumer_sales_invoice()
+
+		result = initiate_payment(
+			reference_name=si.name, phone_number="0742665816", gateway="Mpesa-ChapChap KES", cash_amount=400
+		)
+		self.assertFalse(result["reused_existing"])
+		self.assertEqual(result["amount"], 600)
+		self.assertEqual(result["cash_amount"], 400)
+
+		# the cash half is booked as a submitted Payment Entry in the Cash mode
+		cash_entries = self._cash_payment_entries(si.name)
+		self.assertEqual(len(cash_entries), 1)
+		self.assertEqual(frappe.db.get_value("Payment Entry", cash_entries[0], "paid_amount"), 400)
+		self.assertEqual(frappe.db.get_value("Payment Entry", cash_entries[0], "docstatus"), 1)
+
+		# the STK push covers only the remainder and the invoice owes exactly that
+		self.assertEqual(mock_connector.return_value.stk_push.call_args.kwargs["amount"], 600)
+		self.assertEqual(
+			frappe.db.get_value("Payment Request", result["payment_request"], "grand_total"), 600
+		)
+		si.reload()
+		self.assertEqual(si.outstanding_amount, 600)
+
+		# the customer completes the prompt - the callback settles the remainder
+		checkout_id = frappe.get_last_doc(
+			"Integration Request", {"integration_request_service": "Mpesa"}
+		).name
+		callback_url = urlparse(mock_connector.return_value.stk_push.call_args.kwargs["callback_url"])
+		token = parse_qs(callback_url.query)["token"][0]
+		callback_response = get_payment_callback_payload(
+			Amount=600, CheckoutRequestID=checkout_id, MpesaReceiptNumber="SPLITREC1"
+		)
+		verify_callback(callback_response, token)
+
+		pr = frappe.get_doc("Payment Request", result["payment_request"])
+		self.assertEqual(pr.status, "Paid")
+		self.assertEqual(pr.mpesa_receipt_number, "SPLITREC1")
+		si.reload()
+		self.assertEqual(si.status, "Paid")
+		self.assertEqual(si.outstanding_amount, 0)
+
+		# cleanup: cancel both Payment Entries first - a live PE trips the PR's
+		# cancel guard - then the request; cancelled records are the tombstone
+		for pe_name in self._payment_entries_against(si.name):
+			frappe.get_doc("Payment Entry", pe_name).cancel()
+		pr.reload()
+		pr.cancel()
+
+	@patch("payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.MpesaConnector")
+	def test_split_caps_total_at_outstanding_and_rejects_full_cash(
+		self, mock_connector, mock_stk_push, mock_get_account_balance
+	):
+		from payments.api import initiate_payment, is_cash_payment_booked
+
+		mock_stk_push.side_effect = generate_stk_push
+		mock_connector.return_value.stk_push.side_effect = (
+			lambda **kwargs: get_payment_request_response_payload(kwargs["amount"])
+		)
+		set_request(method="POST", base_url="https://pos.example.com")
+		create_mpesa_settings(payment_gateway_name="ChapChap KES", company="ChapChap")
+
+		# an amount above what is owed is capped at the outstanding - never over-collect
+		si = create_consumer_sales_invoice()
+		capped = initiate_payment(
+			reference_name=si.name, phone_number="0742665816", gateway="Mpesa-ChapChap KES", amount=5000
+		)
+		self.assertEqual(capped["amount"], 1000)
+		self.assertEqual(
+			frappe.db.get_value("Payment Request", capped["payment_request"], "grand_total"), 1000
+		)
+
+		# cash covering the whole debt leaves nothing to push - rejected before
+		# any document is created
+		si_two = create_consumer_sales_invoice()
+		with self.assertRaises(frappe.ValidationError):
+			initiate_payment(
+				reference_name=si_two.name,
+				phone_number="0742665816",
+				gateway="Mpesa-ChapChap KES",
+				cash_amount=1000,
+			)
+		self.assertFalse(frappe.db.exists("Payment Request", {"reference_name": si_two.name}))
+		self.assertFalse(is_cash_payment_booked("Sales Invoice", si_two.name))
+
+		# a negative cash portion is rejected
+		with self.assertRaises(frappe.ValidationError):
+			initiate_payment(
+				reference_name=si_two.name,
+				phone_number="0742665816",
+				gateway="Mpesa-ChapChap KES",
+				cash_amount=-5,
+			)
+
+	@patch("payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.MpesaConnector")
+	def test_split_retry_does_not_book_cash_twice(
+		self, mock_connector, mock_stk_push, mock_get_account_balance
+	):
+		from payments.api import initiate_payment
+
+		mock_stk_push.side_effect = generate_stk_push
+		mock_connector.return_value.stk_push.side_effect = (
+			lambda **kwargs: get_payment_request_response_payload(kwargs["amount"])
+		)
+		set_request(method="POST", base_url="https://pos.example.com")
+		create_mpesa_settings(payment_gateway_name="ChapChap KES", company="ChapChap")
+		si = create_consumer_sales_invoice()
+
+		first = initiate_payment(
+			reference_name=si.name, phone_number="0742665816", gateway="Mpesa-ChapChap KES", cash_amount=400
+		)
+		self.assertEqual(first["cash_amount"], 400)
+
+		# the prompt dies without a callback; the retry re-pushes the remainder
+		frappe.db.set_value(
+			"Payment Request",
+			first["payment_request"],
+			"creation",
+			frappe.utils.now_datetime() - timedelta(minutes=10),
+		)
+		retried = initiate_payment(
+			reference_name=si.name,
+			phone_number="0742665816",
+			gateway="Mpesa-ChapChap KES",
+			retry=True,
+			cash_amount=400,
+		)
+		self.assertFalse(retried["reused_existing"])
+		self.assertNotEqual(retried["payment_request"], first["payment_request"])
+		self.assertEqual(frappe.db.get_value("Payment Request", first["payment_request"], "docstatus"), 2)
+		# the cash was booked by the original attempt - the re-push collects the
+		# remainder the outstanding still shows, and never books the cash twice
+		self.assertEqual(retried["cash_amount"], 0.0)
+		self.assertEqual(retried["amount"], 600)
+		self.assertEqual(
+			frappe.db.get_value("Payment Request", retried["payment_request"], "grand_total"), 600
+		)
+		self.assertEqual(len(self._cash_payment_entries(si.name)), 1)
+
+		# cleanup: the booked cash entry is cancelled, the re-pushed request cancelled
+		for pe_name in self._cash_payment_entries(si.name):
+			frappe.get_doc("Payment Entry", pe_name).cancel()
+		frappe.get_doc("Payment Request", retried["payment_request"]).cancel()
+
+	def _count_mpesa_requests(self, payment_request):
+		return frappe.db.count(
+			"Integration Request",
+			{"reference_doctype": "Payment Request", "reference_docname": payment_request},
+		)
+
+	def _payment_entries_against(self, sales_invoice):
+		return frappe.get_all(
+			"Payment Entry",
+			filters=[
+				["Payment Entry Reference", "reference_doctype", "=", "Sales Invoice"],
+				["Payment Entry Reference", "reference_name", "=", sales_invoice],
+			],
+			pluck="name",
+		)
+
+	def _cash_payment_entries(self, sales_invoice):
+		return frappe.get_all(
+			"Payment Entry",
+			filters=[
+				["Payment Entry Reference", "reference_doctype", "=", "Sales Invoice"],
+				["Payment Entry Reference", "reference_name", "=", sales_invoice],
+				["mode_of_payment", "=", "Cash"],
+				["docstatus", "=", 1],
+			],
+			pluck="name",
+		)
+
+
+def create_consumer_sales_invoice():
+	"""A submitted KES Sales Invoice on ChapChap - the shape a consumer REST
+	payment references. M-Pesa is KES-only, so the fixture mirrors production."""
+	return create_sales_invoice(
+		qty=1,
+		rate=1000,
+		company="ChapChap",
+		customer="_Test Customer KES",
+		currency="KES",
+		debit_to="Debtors - ChapChap",
+		income_account="Sales - ChapChap",
+		cost_center="Main - ChapChap",
+	)
 
 
 def mock_stk_push_response(callback_tokens):
