@@ -225,8 +225,10 @@ curl -X POST http://localhost:8001/api/method/payments.api.initiate_payment \
 |---|---|---|
 | `reference_name` | yes | Name of the document being paid for (Sales Order / Sales Invoice / POS Invoice). Doctype auto-detected. |
 | `phone_number` | yes | Customer mobile, **local format** (`07XXXXXXXX` or `7XXXXXXXX`). |
-| `amount` | no | Defaults to the reference document's grand total. Must be > 0. |
+| `amount` | no | Defaults to the reference document's **outstanding amount**. An explicit amount is capped at the outstanding — a partially paid document is never billed its full grand total again. Must be > 0. |
 | `gateway` | no | Only needed when a company has several Phone gateways configured — pass the gateway name (the error message lists the options). It must belong to the reference document's company. |
+| `cash_amount` | no | Cash portion of a split payment (§2a): booked as a submitted Payment Entry in the Cash mode of payment, and the STK prompt covers only the remainder. Capped at the outstanding. |
+| `retry` | no | `true` re-pushes a stuck prompt — see [Retrying failed payments](#retrying-failed-payments). |
 
 Response:
 
@@ -241,19 +243,23 @@ Response:
     "phone_number": "0712345678",
     "gateway": "Mpesa-ChapChap Mpesa",
     "reference": "Sales Invoice ACC-SINV-2026-00002",
-    "reused_existing": false
+    "reused_existing": false,
+    "cash_amount": 0.0
   }
 }
 ```
 
 - `status: "Requested"` means the STK prompt was sent — the customer now enters
   their M-Pesa PIN on their phone.
+- `amount` is the M-Pesa portion (total minus `cash_amount`); `cash_amount`
+  echoes the cash half booked in the same call (0 when not splitting).
 - **Idempotent:** calling again for the same reference + gateway returns the
   existing open/settled Payment Request (`reused_existing: true`) instead of
-  stacking a duplicate or double-pushing.
+  stacking a duplicate or double-pushing. A stuck prompt is the exception —
+  pass `retry: true` once the prompt window has passed.
 - If Daraja rejects the request (bad number, config problem), the call fails
-  with the exact gateway error message and no draft Payment Request is left
-  behind — retries start clean.
+  with the exact gateway error message and no draft Payment Request — and no
+  booked cash entry — is left behind; retries start clean.
 
 ### ⚠️ Phone number format
 
@@ -264,6 +270,64 @@ Put the number in **local format**:
 
 The rule (`sanitize_mobile_number`): `"254" + number.lstrip("0")`. Verified:
 `0712345678` → `254712345678`.
+
+---
+
+## 2a. Split payment — cash + M-Pesa in one call
+
+A customer who pays part of the bill in cash and the rest on M-Pesa is a
+single call: pass `cash_amount` and the endpoint books the cash portion as a
+submitted **Payment Entry** in the company's Cash mode of payment, then pushes
+the STK prompt for the remainder only.
+
+```bash
+# invoice of 1000 - collect 400 cash, push 600 via M-Pesa
+curl -X POST http://localhost:8001/api/method/payments.api.initiate_payment \
+  -H "Authorization: token <api_key>:<api_secret>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "reference_name": "ACC-SINV-2026-00002",
+    "phone_number": "0712345678",
+    "cash_amount": 400
+  }'
+```
+
+```json
+{
+  "message": {
+    "success": true,
+    "payment_request": "ACC-PRQ-2026-00047",
+    "status": "Requested",
+    "amount": 600.0,
+    "currency": "KES",
+    "phone_number": "0712345678",
+    "gateway": "Mpesa-ChapChap Mpesa",
+    "reference": "Sales Invoice ACC-SINV-2026-00002",
+    "reused_existing": false,
+    "cash_amount": 400.0
+  }
+}
+```
+
+The invoice now owes exactly 600; the customer's M-Pesa PIN entry settles the
+remainder and the invoice goes `Paid` like any single-tender payment.
+
+Rules:
+
+- **Capped at the outstanding.** `cash_amount` may not exceed what is owed,
+  and the total (`amount` if passed, else the outstanding) is capped the same
+  way — the two halves can never over-collect. Cash covering the whole debt is
+  rejected with a specific error before anything is created (book the cash
+  Payment Entry directly instead).
+- **A retry never books the cash twice.** If the M-Pesa half fails and the
+  caller retries with the same `cash_amount`, the cash portion is not booked
+  again — the re-push collects the remainder the outstanding still shows, and
+  the response echoes `cash_amount: 0`.
+- **Gateway failure rolls the cash back.** If Daraja rejects the prompt after
+  the cash entry was booked, the cash Payment Entry is cancelled and the draft
+  request dropped, so the call leaves no trace.
+- The cash entry uses the company's default **Cash** account and a Cash mode
+  of payment; the company must have both (standard ERPNext setup).
 
 ---
 
@@ -360,15 +424,19 @@ create_invoice(company, item_code, customer?, amount?)
   → creates + submits a Sales Invoice for the company
   → returns the invoice name for initiate_payment
 
-initiate_payment(reference_name, phone_number)
-  → auto-detect reference doctype, read company/customer/currency/grand_total
+initiate_payment(reference_name, phone_number, amount?, cash_amount?, retry?)
+  → auto-detect reference doctype, read company/customer/currency;
+    cap the total at the document's outstanding amount
   → resolve the company's Phone-channel Payment Gateway Account
-  → create Payment Request (Inward, channel Phone, email_to = phone)
+  → cash_amount > 0 → book a submitted Payment Entry (Cash mode) first
+  → existing Requested request older than 120s + retry → cancel it, then
+    create a fresh Payment Request (Inward, channel Phone, email_to = phone)
   → submit → before_submit → request_phone_payment()
       splits amount if over transaction_limit
       generates a callback token (sha256-stored)
   → generate_stk_push() → Daraja /mpesa/stkpush/v1/processrequest
   → Integration Request created (named after CheckoutRequestID)
+  → gateway failure → cash entry cancelled, draft request deleted
 Customer enters PIN on phone
   → Daraja POSTs stkCallback → payments.callback.mpesa_stk_callback
       logs the callback (Mpesa Callback Log, tied to the company)
@@ -395,48 +463,59 @@ Full detail: `mpesa_payment_flow.md`.
 
 ---
 
-## Improvement: one-call STK retry (`initiate_payment`)
+## Retrying failed payments
 
-**Not implemented yet — proposed next change.** Today a customer who never
-completes the STK prompt (prompt expires on the phone, ~60s, or is cancelled)
-leaves the Payment Request stuck in `Requested` forever: Daraja sends a
-non-zero ResultCode callback, the Integration Request goes `Failed`, but the
-Payment Request is never cancelled or re-pushed. Because `initiate_payment` is
-idempotent, a plain re-call finds the stuck `Requested` request and returns
-`reused_existing: true` **without sending a new prompt** — so retrying today
-requires a desk-level cancel first:
+A customer who never completes the STK prompt (it expires on the phone after
+~60s, or is cancelled on it) leaves the Payment Request stuck in `Requested`.
+Two mechanisms recover from that — both consumer-side, no desk rights needed:
+
+**1. Failure-callback release (automatic).** When Daraja reports the failure
+back (non-zero ResultCode — cancelled, insufficient balance, expired prompt),
+the callback handler cancels the stuck Payment Request, provided nothing was
+collected against it (a split request whose other halves succeeded stays
+open). The next plain `initiate_payment` call then pushes a fresh prompt — no
+flag needed:
 
 ```bash
-# 1. cancel the stuck request (needs desk-level rights — consumers don't have them)
-curl -X POST http://localhost:8001/api/v2/document/ACC-PRQ-2026-00021/method/cancel \
-  -H "Authorization: token <api_key>:<api_secret>"
-
-# 2. re-initiate — the cancelled request no longer blocks, so a fresh Payment
-#    Request is created and a new STK push goes out
 curl -X POST http://localhost:8001/api/method/payments.api.initiate_payment \
   -H "Authorization: token <api_key>:<api_secret>" -H "Content-Type: application/json" \
   -d '{"reference_name": "ACC-SINV-2026-00003", "phone_number": "0742665816"}'
 ```
 
-(If Daraja rejected the push *before* any prompt went out — bad number, config
-error — there is nothing to cancel: `initiate_payment` already deletes the
-draft on gateway failure, so a plain re-call retries cleanly.)
+**2. `retry: true` (when the failure callback never arrives).** If Daraja's
+failure callback is lost, the request stays stuck in `Requested` and a plain
+re-call would reuse it without pushing. Pass `retry: true` instead: once the
+request is older than the prompt window (120s — the ~60s phone expiry plus a
+callback-delay buffer), the call cancels it and creates a fresh one with a new
+STK push, all in one call:
 
-**Proposed design:** add a `retry` flag to `initiate_payment`:
+```bash
+curl -X POST http://localhost:8001/api/method/payments.api.initiate_payment \
+  -H "Authorization: token <api_key>:<api_secret>" -H "Content-Type: application/json" \
+  -d '{
+    "reference_name": "ACC-SINV-2026-00003",
+    "phone_number": "0742665816",
+    "retry": true
+  }'
+```
 
-- When the existing Payment Request for the reference + gateway is `Requested`
-  and older than the STK prompt timeout, cancel it and create a fresh one —
-  the new submit fires a new STK push, all in one call.
-- Keep the current idempotent behaviour for `Paid` requests and for `Requested`
-  requests still within the prompt window (re-calling must never double-push
-  while a prompt is live).
-- The cancel runs server-side with the endpoint's own permissions, so consumer
-  callers need no desk access.
-- Note: re-settling an *already-delivered* callback is deliberately not a
-  retry path — Daraja does not re-send callbacks and `verify_transaction`'s
-  replay guard ignores any Integration Request not in `Queued`. A payment that
-  failed to settle is collected again via a fresh STK push; the failed
-  Integration Request stays as the audit trail.
+Guarantees:
+
+- A `Requested` request **younger than 120s is never re-pushed** — the call
+  returns it with `reused_existing: true`, so a live prompt is never
+  double-pushed while the customer can still answer it.
+- `Paid` requests are never touched.
+- The cancel runs server-side with the endpoint's own permissions.
+- With a `cash_amount` split, the retry re-pushes only the M-Pesa remainder —
+  the cash booked by the failed attempt is never booked twice (§2a).
+- Re-settling an *already-delivered* callback is deliberately not a retry
+  path — Daraja does not re-send callbacks and the settlement replay guard
+  ignores any Integration Request not in `Queued`. A payment that failed to
+  settle is collected again via a fresh STK push; the failed Integration
+  Request stays as the audit trail.
+- If Daraja rejected the push *before* any prompt went out (bad number, config
+  error), there is nothing to cancel: the draft request and any booked cash
+  are cleaned up on gateway failure, so a plain re-call retries cleanly.
 
 ---
 

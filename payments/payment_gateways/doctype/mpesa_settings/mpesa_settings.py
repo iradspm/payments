@@ -277,6 +277,10 @@ def verify_transaction(**kwargs):
 
 	else:
 		integration_request.handle_failure(transaction_response)
+		# the prompt is dead (expired or cancelled on the phone) - release the Payment
+		# Request so a plain re-call of initiate_payment pushes a fresh STK prompt
+		# instead of reusing a request that can never settle
+		release_payment_request_on_failure(integration_request)
 
 	frappe.publish_realtime(
 		event="process_phone_payment",
@@ -289,6 +293,43 @@ def verify_transaction(**kwargs):
 			"failure_message": (transaction_response or {}).get("ResultDesc", "") if not success else "",
 		},
 	)
+
+
+def release_payment_request_on_failure(integration_request):
+	"""Cancel the failed prompt's Payment Request so a retry can push a fresh one.
+
+	Only when nothing of the request has been collected - a split request whose other
+	parts succeeded keeps its request open. A cancellation failure is logged, never
+	raised: the callback must still be acknowledged to Daraja.
+	"""
+	if (
+		integration_request.reference_doctype != "Payment Request"
+		or not integration_request.reference_docname
+	):
+		return
+
+	try:
+		collected = frappe.db.count(
+			"Integration Request",
+			{
+				"reference_doctype": "Payment Request",
+				"reference_docname": integration_request.reference_docname,
+				"status": "Completed",
+				"name": ("!=", integration_request.name),
+			},
+		)
+		if collected:
+			return
+
+		pr = frappe.get_doc("Payment Request", integration_request.reference_docname)
+		# a submitted, still-open request is exactly the stuck state this releases;
+		# Paid / Cancelled / draft requests are left alone
+		if pr.docstatus == 1 and pr.status == "Requested":
+			pr.cancel()
+	except Exception:
+		frappe.log_error(
+			"Mpesa: Failed to release payment request after failed STK", frappe.get_traceback()
+		)
 
 
 def get_callback_token_hash(token):
