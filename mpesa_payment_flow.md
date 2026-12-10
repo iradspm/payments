@@ -186,8 +186,10 @@ Result after setup, for company X:
        `total_paid >= pr.grand_total` →
        `pr.run_method("on_payment_authorized", "Completed")` marks the
        **Payment Request as Paid**
-     - writes the comma-joined `mpesa_receipt_number` onto the **POS Invoice**
-       (custom field added by `mpesa_custom_fields.py`)
+     - writes the comma-joined `mpesa_receipt_number` onto the **Payment
+       Request** (custom field added by `get_payments_erpnext_custom_fields`),
+       and — for POS references — onto the **POS Invoice** as well (custom
+       field added by `mpesa_custom_fields.py`)
      - `integration_request.handle_success(transaction_response)`
    - **failure path** — any other `ResultCode`, or an exception in the success
      path → `integration_request.handle_failure(...)`, error logged
@@ -220,7 +222,7 @@ Request → Paid, cashier notified in real time.
 | `payments/payment_gateways/doctype/mpesa_settings/mpesa_connector.py` | Daraja HTTP client (OAuth, STK push, account balance) |
 | `payments/payment_gateways/doctype/mpesa_settings/mpesa_settings.json` | Settings fields incl. required `company` |
 | `payments/payment_gateways/doctype/mpesa_settings/mpesa_custom_fields.py` | `mpesa_receipt_number` field on POS Invoice |
-| `payments/utils/utils.py` | `create_payment_gateway`, `get_payment_gateway_controller` |
+| `payments/utils/utils.py` | `create_payment_gateway`, `get_payment_gateway_controller`, `mpesa_receipt_number` field on Payment Request (after_migrate) |
 | `erpnext/.../pos_invoice/pos_invoice.py:843,880,907` | Payment Request creation from POS |
 | `erpnext/.../payment_request/payment_request.py:370,524` | Submit → `request_phone_payment` |
 | `erpnext/accounts/utils.py` `create_payment_gateway_account` | Hook target that creates the gateway account (company-scoped since PR #319) |

@@ -216,7 +216,7 @@ curl "http://localhost:8001/api/method/payments.api.payment_status?reference_nam
 | Parameter | Notes |
 |---|---|
 | `payment_request` | The name returned by `initiate_payment`. |
-| `reference_name` | The document being paid for — alternative lookup. |
+| `reference_name` | The document being paid for — alternative lookup. The Payment Request's own name is also accepted. |
 
 Response:
 
@@ -237,7 +237,9 @@ Response:
 
 `status` lifecycle: `Draft` → `Requested` (STK sent) → `Paid` (customer entered
 PIN, callback settled). `Cancelled` if cancelled. `mpesa_receipt_number` is
-filled once settled (for POS Invoice references it lands on the invoice).
+filled once settled — it is recorded on the Payment Request itself, so it is
+returned for every reference type (for POS Invoice references it also lands on
+the invoice).
 
 The customer does **not** call anything — after they approve the prompt, Daraja
 calls back the site (`payments.callback.mpesa_stk_callback`), which logs the

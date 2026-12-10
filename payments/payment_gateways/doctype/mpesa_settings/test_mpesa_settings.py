@@ -85,12 +85,17 @@ class TestMpesaSettings(PaymentsTestSuite):
 	def tearDown(self):
 		super().tearDown()
 		for x in frappe.db.get_all("POS Opening Entry"):
-			frappe.get_doc("POS Opening Entry", x.name).cancel().delete()
+			try:
+				frappe.get_doc("POS Opening Entry", x.name).cancel().delete()
+			except frappe.ValidationError:
+				# the site may carry live opening entries with unconsolidated
+				# invoices - those are not this module's to cancel
+				continue
 		frappe.db.sql("delete from `tabIntegration Request` where integration_request_service = 'Mpesa'")
 		frappe.db.sql("delete from `tabMpesa Callback Log`")
 		# delete only this module's settings - a blanket wipe would orphan the site's
 		# real gateways, whose account rows then hijack gateway resolution
-		for name in ("_Test", "_Account Balance", "Payment", "Express"):
+		for name in ("_Test", "_Account Balance", "Payment", "Express", "ChapChap KES"):
 			if frappe.db.exists("Mpesa Settings", name):
 				frappe.delete_doc("Mpesa Settings", name, ignore_permissions=True)
 			gateway = f"Mpesa-{name}"
@@ -576,15 +581,20 @@ class TestMpesaSettings(PaymentsTestSuite):
 		# the callback url is built from the request that starts the stk push
 		set_request(method="POST", base_url="https://pos.example.com")
 
+		# M-Pesa is KES-only, so the settlement is exercised on a KES company (ChapChap)
+		# whose debtor, income and gateway accounts are all KES - the production shape.
+		# A USD company would demand a cross-currency exchange rate the gateway never has.
+		create_mpesa_settings(payment_gateway_name="ChapChap KES", company="ChapChap")
+
 		si = create_sales_invoice(
 			qty=1,
 			rate=100,
-			company="Wind Power LLC",
+			company="ChapChap",
 			customer="_Test Customer KES",
 			currency="KES",
-			debit_to="Debtors - WP",
-			income_account="Sales - WP",
-			cost_center="Main - WP",
+			debit_to="Debtors - ChapChap",
+			income_account="Sales - ChapChap",
+			cost_center="Main - ChapChap",
 		)
 		pr = make_payment_request(
 			dt="Sales Invoice",
@@ -592,7 +602,7 @@ class TestMpesaSettings(PaymentsTestSuite):
 			mute_email=1,
 			submit_doc=1,
 			return_doc=1,
-			payment_gateway="Mpesa-Payment",
+			payment_gateway="Mpesa-ChapChap KES",
 		)
 		self.assertEqual(pr.payment_channel, "Phone")
 
@@ -607,24 +617,43 @@ class TestMpesaSettings(PaymentsTestSuite):
 		)
 		verify_callback(callback_response, token)
 
-		# the request is settled. A Phone-channel request records the payment on
-		# itself (ERPNext's set_as_paid marks it Paid without booking a Payment
-		# Entry - that only happens for non-phone channels), so the SI's outstanding
-		# is intentionally not asserted here.
+		# the request is settled and the payment is booked. ERPNext's set_as_paid
+		# skips the Payment Entry for Phone-channel requests (the POS flow submits
+		# its invoice already paid), so the settlement books one for a consumer
+		# Sales Invoice reference - otherwise the invoice would stay Unpaid.
 		pr.reload()
 		self.assertEqual(pr.status, "Paid")
 		self.assertEqual(pr.outstanding_amount, 0)
+		# the receipts are recorded on the request itself, so the consumer API can
+		# report them for any reference type - not just POS Invoices
+		self.assertEqual(pr.mpesa_receipt_number, "SINVREC1")
+
+		si.reload()
+		self.assertEqual(si.status, "Paid")
+		self.assertEqual(si.outstanding_amount, 0)
+
+		payment_entries = frappe.get_all(
+			"Payment Entry",
+			filters=[
+				["Payment Entry Reference", "reference_doctype", "=", "Sales Invoice"],
+				["Payment Entry Reference", "reference_name", "=", si.name],
+			],
+			pluck="name",
+		)
+		self.assertEqual(len(payment_entries), 1)
+		self.assertEqual(frappe.db.get_value("Payment Entry", payment_entries[0], "docstatus"), 1)
 
 		# the integration request completed rather than failing
 		integration_request = frappe.get_doc("Integration Request", checkout_id)
 		self.assertEqual(integration_request.status, "Completed")
 
-		# cleanup: drop the PR and the integration request; the test framework
-		# rolls the invoice and its ledger entries back
+		# cleanup: cancel the PE first - a live PE trips the PR's cancel guard -
+		# then the PR. A booked PE cannot be deleted while its GL entries exist,
+		# so cancelled records are the tombstone; the framework rolls the rest back
 		integration_request.delete()
+		frappe.get_doc("Payment Entry", payment_entries[0]).cancel()
 		pr.reload()
 		pr.cancel()
-		pr.delete()
 
 
 def mock_stk_push_response(callback_tokens):
@@ -647,7 +676,7 @@ def verify_callback(callback_response, token, handler=verify_transaction):
 		del frappe.local.request
 
 
-def create_mpesa_settings(payment_gateway_name="Express"):
+def create_mpesa_settings(payment_gateway_name="Express", company="Wind Power LLC"):
 	if frappe.db.exists("Mpesa Settings", payment_gateway_name):
 		return frappe.get_doc("Mpesa Settings", payment_gateway_name)
 
@@ -656,7 +685,7 @@ def create_mpesa_settings(payment_gateway_name="Express"):
 			"doctype": "Mpesa Settings",
 			"sandbox": 1,
 			"payment_gateway_name": payment_gateway_name,
-			"company": "Wind Power LLC",
+			"company": company,
 			"consumer_key": "5sMu9LVI1oS3oBGPJfh3JyvLHwZOdTKn",
 			"consumer_secret": "VI1oS3oBGPJfh3JyvLHw",
 			"online_passkey": "LVI1oS3oBGPJfh3JyvLHwZOd",
