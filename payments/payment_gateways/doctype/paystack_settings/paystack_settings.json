@@ -10,6 +10,7 @@
   "company",
   "secret_key",
   "sandbox",
+  "base_url",
   "webhook_url",
   "column_break_4",
   "test_connection"
@@ -44,6 +45,11 @@
    "label": "Sandbox (Test Keys)"
   },
   {
+   "fieldname": "base_url",
+   "fieldtype": "Data",
+   "label": "Base URL"
+  },
+  {
    "fieldname": "webhook_url",
    "fieldtype": "Data",
    "label": "Webhook URL",
@@ -61,7 +67,7 @@
  ],
  "link_display_mode": "Search",
  "links": [],
- "modified": "2026-12-11 15:30:00.000000",
+ "modified": "2026-12-11 16:30:00.000000",
  "modified_by": "Administrator",
  "module": "Payment Gateways",
  "name": "Paystack Settings",

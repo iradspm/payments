@@ -151,6 +151,36 @@ class TestPaystackSettings(PaymentsTestSuite):
 				amount=100, currency="USD", reference_doctype="Sales Invoice", reference_docname="x"
 			)
 
+	def test_base_url_overrides_webhook_url(self):
+		doc = frappe.get_doc("Paystack Settings", "_Test")
+		doc.base_url = "https://pay.example.com/"
+		doc.save()
+		self.assertEqual(
+			doc.webhook_url,
+			"https://pay.example.com/api/method/payments.payment_gateways.paystack.webhook.paystack_webhook",
+		)
+
+	def test_base_url_overrides_checkout_callback(self):
+		doc = frappe.get_doc("Paystack Settings", "_Test")
+		doc.base_url = "https://pay.example.com"
+		doc.save()
+		with patch(
+			"payments.payment_gateways.doctype.paystack_settings.paystack_settings.PaystackConnector"
+		) as mock_connector:
+			mock_connector.return_value.initialize_transaction.return_value = {
+				"authorization_url": "https://checkout.paystack.com/abc123",
+			}
+			doc.get_payment_url(
+				amount=100,
+				currency="KES",
+				reference_doctype="Sales Invoice",
+				reference_docname="ACC-SINV-2026-00001",
+				payer_email="buyer@example.com",
+			)
+
+		kwargs = mock_connector.return_value.initialize_transaction.call_args.kwargs
+		self.assertTrue(kwargs["callback_url"].startswith("https://pay.example.com/payment-success"))
+
 	def test_initialize_sends_subunit_amount(self):
 		# Paystack charges in the currency's subunit - KES 100 must cross the wire as 10000
 		with patch("payments.payment_gateways.paystack.connection.make_post_request") as mock_post:

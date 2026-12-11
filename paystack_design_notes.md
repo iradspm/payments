@@ -62,9 +62,13 @@ endpoint does accept.
 ## Settings fields
 
 `payment_gateway_name` (autoname), `company` (required), `secret_key` (Password — also
-signs webhooks), `sandbox` (informational), `webhook_url` (read-only, populated in
-`validate()` with the exact URL to paste into the Paystack dashboard), and a
-`test_connection` button.
+signs webhooks), `sandbox` (informational), `base_url` (optional — the public base URL
+Paystack's webhooks and the buyer's post-payment redirect land on; for sites behind a
+proxy or reached internally, where the request-derived address is wrong; defaults to the
+site address when empty), `webhook_url` (read-only, populated in `validate()` from
+`base_url` with the exact URL to paste into the Paystack dashboard), and a
+`test_connection` button (wired in `paystack_settings.js` — a Button field invokes the
+script handler with the same fieldname, which calls the whitelisted server method).
 
 ## Out of scope / follow-ups
 

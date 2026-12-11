@@ -33,8 +33,14 @@ class PaystackSettings(Document):
 			)
 		# read-only reference: the exact URL to paste into the Paystack dashboard webhook settings
 		self.webhook_url = (
-			f"{get_url()}/api/method/payments.payment_gateways.paystack.webhook.paystack_webhook"
+			f"{self.get_base_url()}/api/method/payments.payment_gateways.paystack.webhook.paystack_webhook"
 		)
+
+	def get_base_url(self):
+		# the site may sit behind a proxy or only be reachable internally, where the
+		# request-derived address is wrong - the settings can pin the public base URL
+		# that Paystack's webhooks and the buyer's post-payment redirect land on
+		return (self.base_url or "").strip().rstrip("/") or get_url()
 
 	def validate_transaction_currency(self, currency):
 		if currency not in self.supported_currencies:
@@ -83,7 +89,7 @@ class PaystackSettings(Document):
 
 		There is no zero-charge "ping" endpoint; verifying a reference that cannot
 		exist distinguishes the two outcomes by status - 401/403 means the key was
-		rejected, anything else (a 404 for the missing transaction) means it was accepted.
+		rejected, anything else (a 400 for the missing transaction) means it was accepted.
 		"""
 		secret_key = self.get_password("secret_key")
 		if not secret_key:
@@ -105,9 +111,9 @@ class PaystackSettings(Document):
 					title=_("Invalid Secret Key"),
 				)
 			frappe.msgprint(
-				_("Paystack accepted the secret key (the transaction lookup returned {0}, as expected for a test reference).").format(
-					status_code or "no response"
-				),
+				_(
+					"Secret key accepted by Paystack - the lookup returned {0} for the deliberately nonexistent test reference, which is the expected result when the key is valid."
+				).format(status_code or "no response"),
 				indicator="green",
 			)
 			return
@@ -133,7 +139,7 @@ class PaystackSettings(Document):
 				reference=reference,
 				amount=amount,
 				currency=currency,
-				callback_url=f"{get_url()}/payment-success?doctype={args.reference_doctype}&docname={args.reference_docname}",
+				callback_url=f"{self.get_base_url()}/payment-success?doctype={args.reference_doctype}&docname={args.reference_docname}",
 				customer_email=args.payer_email,
 				customer_name=args.payer_name,
 			)
