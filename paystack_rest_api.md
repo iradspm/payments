@@ -12,6 +12,11 @@ Implemented in `payments/api.py`. The M-Pesa guide (`mpesa_rest_api.md`) covers
 the STK-push loop; this is the card analogue. Both share `create_invoice` and
 `create_customer`.
 
+Verified live end to end (2026-12-11, MedWin gateway): checkout initiation →
+payment → signed webhook through the public tunnel → server-side verify →
+Payment Request `Paid` → Payment Entry booked → replayed webhook a no-op;
+forged and unsigned deliveries logged `Rejected`.
+
 Endpoints:
 
 | Endpoint | Method | Purpose |

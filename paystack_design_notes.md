@@ -1,10 +1,13 @@
 # Paystack Card Payments — Design Notes
 
-Status: **implemented** (2026-12-11). 21/21 unit tests green (14 settings + 7 POS/REST);
-initialize, verify, and the POS counter checkout confirmed against the live Paystack API
-with a test key. Webhook settlement is covered by unit tests; the live webhook delivery
-(the metadata echo below) is the one step that needs a real payment to confirm end to end.
-See `paystack_test_run.md` for how to run the suite.
+Status: **implemented and verified end to end** (2026-12-11). 21/21 unit tests green
+(14 settings + 7 POS/REST); initialize, verify, and the POS counter checkout confirmed
+against the live Paystack API. The full live loop was then proven on the MedWin gateway:
+real checkout → real payment → **signed webhook through the public ngrok tunnel →
+server-side verify → Payment Request Paid → Payment Entry booked → replay redelivery
+rejected as a no-op**. Forged and unsigned deliveries are logged `Rejected`. See
+`paystack_test_run.md` for how to run the suite and `paystack_rest_api.md` for the
+consumer endpoints.
 
 Paystack is the **second** card gateway option, added alongside Flutterwave
 (`flutterwave_design_notes.md`). It mirrors that connector's shape — same routing chain
