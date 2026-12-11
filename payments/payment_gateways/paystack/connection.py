@@ -113,13 +113,15 @@ class PaystackConnector:
 
 
 def verify_webhook_signature(raw_body, signature):
-	"""Match an incoming webhook's x-paystack-signature header against every configured secret.
+	"""Match an incoming webhook's signature header against every configured secret.
 
-	Paystack signs webhooks with HMAC-SHA256 over the raw request body, keyed with the
-	account's own secret key - unlike Flutterwave there is no separate webhook hash. The
-	site can serve several company gateways, each with its own Paystack account, so the
-	sender is identified by finding the settings whose key verifies the body.
-	Returns the matching settings doc, or None when nothing verifies.
+	Paystack signs webhooks with an HMAC-SHA512 signature of the raw request body,
+	keyed with the account's own secret key - unlike Flutterwave there is no separate
+	webhook hash. The HMAC-SHA256 variant is also accepted: the two cannot be told
+	apart from the delivery alone, and verifying either proves possession of the same
+	secret. The site can serve several company gateways, each with its own Paystack
+	account, so the sender is identified by finding the settings whose key verifies
+	the body. Returns the matching settings doc, or None when nothing verifies.
 	"""
 	if not raw_body or not signature:
 		return None
@@ -129,11 +131,10 @@ def verify_webhook_signature(raw_body, signature):
 		secret = frappe.get_doc("Paystack Settings", name).get_password("secret_key")
 		if not secret:
 			continue
-		expected = hmac.new(
-			secret.encode("utf-8"), raw_body, hashlib.sha256
-		).hexdigest()
-		if hmac.compare_digest(expected, signature.strip()):
-			return frappe.get_doc("Paystack Settings", name)
+		for digest in (hashlib.sha512, hashlib.sha256):
+			expected = hmac.new(secret.encode("utf-8"), raw_body, digest).hexdigest()
+			if hmac.compare_digest(expected, signature.strip()):
+				return frappe.get_doc("Paystack Settings", name)
 	return None
 
 

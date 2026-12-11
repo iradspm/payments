@@ -9,13 +9,22 @@ from payments.payment_gateways.doctype.paystack_settings.paystack_settings impor
 	settle_webhook_event,
 )
 from payments.payment_gateways.paystack.connection import verify_webhook_signature
-from payments.payment_gateways.paystack.constants import WEBHOOK_SIGNATURE_HEADER
+from payments.payment_gateways.paystack.constants import (
+	WEBHOOK_SIGNATURE_HEADER,
+	WEBHOOK_SIGNATURE_HEADER_ALT,
+)
 
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])
 def paystack_webhook():
 	raw_body = frappe.request.get_data()
-	signature = frappe.request.headers.get(WEBHOOK_SIGNATURE_HEADER) or ""
+	# Paystack is transitioning x-paystack-signature over to Paystack-Signature;
+	# either header carrying a verifying signature is accepted
+	signature = (
+		frappe.request.headers.get(WEBHOOK_SIGNATURE_HEADER)
+		or frappe.request.headers.get(WEBHOOK_SIGNATURE_HEADER_ALT)
+		or ""
+	)
 
 	settings = verify_webhook_signature(raw_body, signature)
 	if not settings:

@@ -8,10 +8,12 @@ INITIALIZE_PATH = "/transaction/initialize"
 # body alone never moves money
 VERIFY_PATH = "/transaction/verify/{reference}"
 
-# Paystack signs webhook deliveries with this header: HMAC-SHA256 hex digest of the
-# raw request body, keyed with the account's own secret key — there is no separate
-# webhook hash like Flutterwave's
+# Paystack signs webhook deliveries with an HMAC-SHA512 hex digest of the raw
+# request body, keyed with the account's own secret key — there is no separate
+# webhook hash like Flutterwave's. x-paystack-signature is the long-standing
+# header; Paystack is transitioning to Paystack-Signature, so both are accepted.
 WEBHOOK_SIGNATURE_HEADER = "x-paystack-signature"
+WEBHOOK_SIGNATURE_HEADER_ALT = "Paystack-Signature"
 
 # Transaction statuses that mean the money will never arrive. Anything else
 # (ongoing, abandoned, unknown) is treated as in-flight and leaves the request alone.

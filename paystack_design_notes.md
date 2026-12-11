@@ -44,10 +44,14 @@ hosted-checkout QR flow instead.
 - **One endpoint for test and live.** The key prefix (`sk_test_` / `sk_live_`) selects
   the environment; there is no separate sandbox URL (unlike Daraja). The `sandbox` flag
   is informational only.
-- **Webhooks are signed with the secret key.** `x-paystack-signature` is HMAC-SHA256 of
-  the raw body keyed with the account's own secret key — there is no separate webhook
-  hash (Flutterwave has one). `verify_webhook_signature` therefore loops the configured
-  settings and matches whichever key verifies the body.
+- **Webhooks are signed with the secret key.** `x-paystack-signature` is an HMAC-SHA512
+  signature of the raw body keyed with the account's own secret key — there is no
+  separate webhook hash (Flutterwave has one). Paystack is transitioning the header to
+  `Paystack-Signature`, so the receiver accepts either. `verify_webhook_signature` loops
+  the configured settings and matches whichever key verifies the body (trying SHA512
+  first, then the SHA256 variant as a legacy fallback). A SHA256-only verifier rejects
+  **every real delivery** — found via a live payment whose webhook was logged `Rejected`
+  despite the payment succeeding (2026-12-11).
 - **Boolean status envelope.** Responses are `{"status": true/false, "message": …}`; on
   HTTP errors the same envelope sits on the exception's response and is surfaced
   verbatim (`paystack_error`).

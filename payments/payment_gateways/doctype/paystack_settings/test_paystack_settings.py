@@ -321,6 +321,25 @@ class TestPaystackSettings(PaymentsTestSuite):
 		result = post_webhook(payload, signature="")
 		self.assertEqual(result["processing"], "Rejected")
 
+	def test_webhook_accepts_legacy_sha256_signature(self):
+		# the HMAC-SHA256 variant is also accepted: it proves possession of the
+		# same secret and cannot be forged without it
+		payload = dumps({"event": "charge.success", "data": {"id": 1, "reference": "nonexistent"}})
+		signature = hmac.new(
+			TEST_SECRET_KEY.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256
+		).hexdigest()
+		result = post_webhook(payload, signature=signature)
+		self.assertNotEqual(result["processing"], "Rejected")
+
+	def test_webhook_accepts_paystack_signature_header(self):
+		# Paystack is transitioning x-paystack-signature over to Paystack-Signature
+		payload = dumps({"event": "charge.success", "data": {"id": 1, "reference": "nonexistent"}})
+		signature = hmac.new(
+			TEST_SECRET_KEY.encode("utf-8"), payload.encode("utf-8"), hashlib.sha512
+		).hexdigest()
+		result = post_webhook(payload, signature=signature, header_name="Paystack-Signature")
+		self.assertNotEqual(result["processing"], "Rejected")
+
 	def test_on_trash_removes_derived_rows(self):
 		frappe.delete_doc("Paystack Settings", "_Test", ignore_permissions=True)
 		self.assertFalse(frappe.db.exists("Payment Gateway", "Paystack-_Test"))
@@ -387,18 +406,18 @@ def deliver_webhook(ir, amount, status):
 		}
 	)
 	body = payload.encode("utf-8")
-	# Paystack signs with the account's own secret key - no separate webhook hash
-	signature = hmac.new(TEST_SECRET_KEY.encode("utf-8"), body, hashlib.sha256).hexdigest()
+	# Paystack signs with HMAC-SHA512 keyed with the account's own secret key -
+	# no separate webhook hash
+	signature = hmac.new(TEST_SECRET_KEY.encode("utf-8"), body, hashlib.sha512).hexdigest()
 	return post_webhook(payload, signature=signature)
 
 
-def post_webhook(payload, signature):
-	# the receiver reads the raw body and the x-paystack-signature header off
-	# frappe.request - bind a mock request so the handler sees exactly what
-	# Paystack would send
+def post_webhook(payload, signature, header_name="x-paystack-signature"):
+	# the receiver reads the raw body and the signature header off frappe.request -
+	# bind a mock request so the handler sees exactly what Paystack would send
 	mock_request = Mock()
 	mock_request.get_data.return_value = payload.encode("utf-8")
-	mock_request.headers = {"x-paystack-signature": signature}
+	mock_request.headers = {header_name: signature}
 	with patch.object(frappe, "request", mock_request):
 		frappe.local.message_log = []
 		return paystack_webhook()

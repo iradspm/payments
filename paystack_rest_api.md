@@ -299,9 +299,10 @@ Paystack posts payment results to the site. The receiver is
 `payments.payment_gateways.paystack.webhook.paystack_webhook` — guest-callable,
 POST-only.
 
-1. **Signature.** Every delivery carries `x-paystack-signature`: an HMAC-SHA256
-   of the raw body keyed with the account's **secret key** (there is no separate
-   webhook hash). The receiver loops the configured Paystack settings and matches
+1. **Signature.** Every delivery carries an HMAC-SHA512 signature of the raw body
+   keyed with the account's **secret key** (there is no separate webhook hash), in
+   the `x-paystack-signature` header or its successor `Paystack-Signature` — both
+   are accepted. The receiver loops the configured Paystack settings and matches
    whichever key verifies the body; a forged or mis-signed delivery is logged and
    rejected with a 200 (so Paystack stops retrying).
 2. **Resolution.** Paystack assigns its own transaction reference and does not
@@ -363,7 +364,7 @@ paystack_initiate_payment(reference_name, amount?, gateway?)
       gateway failure → draft request deleted, exact error surfaced
 Customer pays on checkout.paystack.com/…
   → Paystack POSTs the webhook → …webhook.paystack_webhook
-      verifies x-paystack-signature (HMAC-SHA256 with the secret key)
+      verifies the webhook signature (HMAC-SHA512 with the secret key)
       resolves the IR from data.metadata.integration_request
       verifies via /transaction/verify/<data.reference>
       amount/currency/reference must match (subunits)
