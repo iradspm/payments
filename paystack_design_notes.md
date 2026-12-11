@@ -1,9 +1,10 @@
 # Paystack Card Payments — Design Notes
 
-Status: **implemented** (2026-12-11). 12/12 unit tests green; initialize and verify
-confirmed against the live Paystack API with a test key. Webhook settlement is covered
-by unit tests; the live webhook delivery (the metadata echo below) is the one step that
-needs a real payment to confirm end to end.
+Status: **implemented** (2026-12-11). 21/21 unit tests green (14 settings + 7 POS/REST);
+initialize, verify, and the POS counter checkout confirmed against the live Paystack API
+with a test key. Webhook settlement is covered by unit tests; the live webhook delivery
+(the metadata echo below) is the one step that needs a real payment to confirm end to end.
+See `paystack_test_run.md` for how to run the suite.
 
 Paystack is the **second** card gateway option, added alongside Flutterwave
 (`flutterwave_design_notes.md`). It mirrors that connector's shape — same routing chain
@@ -12,11 +13,24 @@ where the two differ. Nothing here imports or modifies shipped code paths.
 
 ## Relationship to Flutterwave
 
-- Same routing chain: Mode of Payment (type `General`) → Payment Gateway Account →
-  Payment Gateway (`Paystack-<name>`) → gateway_controller.
+- Same routing chain: Mode of Payment → Payment Gateway Account → Payment Gateway
+  (`Paystack-<name>`) → gateway_controller.
 - Same settlement: webhook → signature verify → server-side re-verify → amount/currency
   match → `on_payment_authorized("Completed")`.
 - The differences are all in the Paystack API contract, below.
+
+## Mode of Payment type is `Phone`, not `General`
+
+ERPNext sizes a Payment Request against a POS Invoice from that document's payment rows,
+but `get_amount` only counts rows whose `type` is `Phone` — every other type sizes to
+zero and the request is rejected with a misleading "Payment Entry is already created".
+The row's `type` is copied from the Mode of Payment, so the Paystack MOP is created with
+`payment_type="Phone"` (the same lever M-Pesa pulls).
+
+This does **not** pull in the STK prompt or the desk phone flow: `create_payment_request`
+(which pushes an STK and requires `contact_mobile`) fires only from the `request_for_payment`
+button that M-Pesa injects, and Paystack never injects it. Paystack settles through its own
+hosted-checkout QR flow instead.
 
 ## Paystack-specific contract
 
@@ -55,9 +69,45 @@ endpoint does accept.
 ## Files
 
 - `payments/payment_gateways/paystack/` — `connection.py` (connector), `constants.py`,
-  `webhook.py` (receiver), `__init__.py`
+  `webhook.py` (receiver), `pos.py` (POS counter checkout + QR),
+  `paystack_pos_custom_fields.py` (the trigger button), `__init__.py`
 - `payments/payment_gateways/doctype/paystack_settings/` — settings doctype + tests
+  (`test_paystack_settings.py`, `test_paystack_pos.py`)
 - `payments/payment_gateways/doctype/paystack_payment_log/` — webhook log doctype
+- `payments/public/js/paystack_pos_invoice.js` — the POS counter screen handler
+- `payments/api.py` — `paystack_initiate_payment` / `paystack_check_payment_status` /
+  `resolve_paystack_gateway_account` (the consumer REST surface)
+
+## POS counter QR flow
+
+The counter flow mirrors the M-Pesa phone flow's shape, not its mechanism: M-Pesa pushes an
+STK prompt to the customer's handset, while Paystack hands the customer a hosted-checkout
+link that the counter renders as a QR (plus a copy-link fallback). Both settle through a
+Payment Request, so the webhook's verified settlement path is reused unchanged.
+
+- `paystack_pos_custom_fields.py` injects a hidden `pay_with_paystack` Button on POS Invoice
+  and a POS Settings `invoice_field` (the same slot M-Pesa's request button uses). A Frappe
+  Button field auto-invokes the script handler named after the fieldname — no explicit
+  click binding needed.
+- `pos.py:create_pos_checkout` builds (or reuses) the Payment Request and returns its
+  `payment_url`; `pos.py:get_checkout_qr` renders that URL as an inline SVG (pyqrcode, which
+  writes bytes so the buffer must be binary). A stale checkout (> 1 h) is cancelled and
+  replaced, the same retry rule M-Pesa applies to a dead STK prompt.
+- Settlement publishes a `process_paystack_payment` realtime event scoped to the POS
+  Invoice's owner; `paystack_pos_invoice.js` listens for it and closes the order. The
+  Integration Request references a Payment Request (webform/desk) or the POS Invoice
+  directly (counter), so `resolve_pos_invoice_name` follows both shapes.
+
+## Verify-on-poll is not possible (found via live API test, 2026-12-11)
+
+The M-Pesa `check_payment_status` pattern polls Daraja to settle a payment whose callback
+has not landed. Paystack cannot support this: both `/transaction/verify` and the
+transaction-list endpoint key off **Paystack's own T-reference**, which only arrives in the
+webhook delivery. A lookup by the merchant `ref` we send returns 400 "Transaction reference
+not found", and the list endpoint exposes no `ref` field to filter on. There is therefore no
+safe way to settle from a poll. `paystack_check_payment_status` is deliberately **read-only**
+(it reports what has been recorded: `Paid` once the webhook has settled the request,
+`Requested` until then) and the signed webhook is the only settlement path.
 
 ## Settings fields
 
@@ -73,7 +123,6 @@ script handler with the same fieldname, which calls the whitelisted server metho
 ## Out of scope / follow-ups
 
 - Refunds (M-Pesa has no refund path either).
-- POS counter button + QR (the Flutterwave notes' "option B"); v1 delivers cards through
-  the checkout-link / webform flow.
-- Stuck-payment verify polling (the `check_payment_status` pattern) as a recovery
-  addition — the webhook + replay guard cover the happy path.
+- Stuck-payment verify polling as a *recovery* addition is architecturally impossible (see
+  "Verify-on-poll is not possible" above) — the webhook + replay guard are the only
+  settlement path, and the read-only status endpoint is the best a poll can do.

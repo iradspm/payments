@@ -51,6 +51,14 @@ class PaystackSettings(Document):
 			)
 
 	def on_update(self):
+		# the POS counter QR flow needs its trigger button on POS Invoice / POS Settings
+		if "erpnext" in frappe.get_installed_apps():
+			from payments.payment_gateways.paystack.paystack_pos_custom_fields import (
+				create_paystack_pos_fields,
+			)
+
+			create_paystack_pos_fields()
+
 		# company is a required field, so it is always set by the time on_update runs
 		company = self.company
 
@@ -67,10 +75,15 @@ class PaystackSettings(Document):
 			company=company,
 		)
 
-		# the Mode of Payment is General (cards are not Phone) - the POS online-payment
-		# trigger stays untouched; v1 delivers cards through the checkout-link flow
+		# ERPNext sizes a Payment Request against a POS Invoice from that document's
+		# payment rows, but only counts rows whose type is Phone (get_amount ignores
+		# every other type), so a General row would size to zero and the request would
+		# be rejected. The type is copied from the Mode of Payment onto each row, hence
+		# Phone here - the same lever M-Pesa pulls. It does not pull in the STK prompt:
+		# that fires only from the request_for_payment button, which M-Pesa injects and
+		# Paystack never does. Paystack settles through its own checkout QR flow.
 		create_mode_of_payment(
-			"Paystack-" + self.payment_gateway_name, payment_type="General", company=company
+			"Paystack-" + self.payment_gateway_name, payment_type="Phone", company=company
 		)
 
 		frappe.db.commit()  # nosemgrep
@@ -225,6 +238,9 @@ def validate_verified_payment(verified, request_data, reference):
 
 
 def settle_request(integration_request, verified):
+	# on_payment_authorized lives on the Payment Request, and the Integration Request
+	# already points straight at it (ERPNext's get_payment_url passes
+	# reference_doctype="Payment Request"), so authorization targets the request itself.
 	if integration_request.reference_doctype and integration_request.reference_docname:
 		try:
 			frappe.get_doc(
@@ -235,6 +251,65 @@ def settle_request(integration_request, verified):
 			# else, so a later error cannot mask it and leave the request hanging
 			integration_request.handle_failure(verified)
 			frappe.log_error("Paystack: Failed to settle payment", frappe.get_traceback())
+			publish_pos_payment_event(integration_request, success=False)
 			return
 
 	integration_request.handle_success(verified)
+	publish_pos_payment_event(integration_request, success=True, verified=verified)
+
+
+def resolve_pos_invoice_name(integration_request):
+	"""The POS Invoice this settled payment belongs to, or None if there is none.
+
+	The counter checkout builds the Integration Request against the POS Invoice
+	directly, while a webform checkout's request references a Payment Request that
+	in turn references the invoice - both shapes are followed so the counter screen
+	is notified whichever path the payment took.
+	"""
+	dt, dn = integration_request.reference_doctype, integration_request.reference_docname
+	if dt == "POS Invoice" and dn:
+		return dn
+	if dt == "Payment Request" and dn:
+		pr = frappe.db.get_value(
+			"Payment Request", dn, ["reference_doctype", "reference_name"], as_dict=True
+		)
+		if pr and pr.reference_doctype == "POS Invoice":
+			return pr.reference_name
+	return None
+
+
+def publish_pos_payment_event(integration_request, success, verified=None):
+	"""Tell an open POS counter screen that this payment finished.
+
+	The counter's QR flow waits on a realtime event to close the order (the same
+	shape as the M-Pesa `process_phone_payment` listener). It only fires when the
+	settled payment's underlying document is a POS Invoice - desk/webform payments
+	have no screen to close - and a failed publish must never undo a settlement
+	that already landed.
+	"""
+	pos_invoice_name = resolve_pos_invoice_name(integration_request)
+	if not pos_invoice_name:
+		return
+
+	try:
+		pos_invoice = frappe.get_doc("POS Invoice", pos_invoice_name)
+		owner = pos_invoice.owner
+	except Exception:
+		return
+
+	message = {
+		"success": bool(success),
+		"amount": flt((verified or {}).get("amount") or 0) / (SUBUNIT_FACTORS.get("KES") or 100),
+		"payment_request": integration_request.reference_docname,
+		"failure_message": "" if success else _("Paystack reported the payment as failed."),
+	}
+	try:
+		frappe.publish_realtime(
+			event="process_paystack_payment",
+			doctype="POS Invoice",
+			docname=pos_invoice_name,
+			user=owner,
+			message=message,
+		)
+	except Exception:
+		frappe.log_error("Paystack: Failed to publish POS payment event", frappe.get_traceback())

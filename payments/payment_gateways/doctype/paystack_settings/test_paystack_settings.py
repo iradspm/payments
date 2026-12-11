@@ -106,7 +106,8 @@ class TestPaystackSettings(PaymentsTestSuite):
 			)
 		)
 		mode = frappe.get_doc("Mode of Payment", "Paystack-_Test")
-		self.assertEqual(mode.type, "General")
+		# Phone is what lets ERPNext size a Payment Request off a POS Invoice payment row
+		self.assertEqual(mode.type, "Phone")
 		self.assertTrue(any(row.company == "ChapChap" for row in mode.accounts))
 		# the settings carry the exact webhook URL to paste into the Paystack dashboard
 		self.assertTrue(
