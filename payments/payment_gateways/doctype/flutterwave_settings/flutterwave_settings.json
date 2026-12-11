@@ -1,0 +1,105 @@
+{
+ "actions": [],
+ "autoname": "field:payment_gateway_name",
+ "creation": "2026-12-11 10:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "payment_gateway_name",
+  "company",
+  "secret_key",
+  "webhook_secret_hash",
+  "sandbox",
+  "column_break_4",
+  "test_connection"
+ ],
+ "fields": [
+  {
+   "fieldname": "payment_gateway_name",
+   "fieldtype": "Data",
+   "label": "Payment Gateway Name",
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "description": "Creates the gateway, its ledger account, and the Mode of Payment for this company",
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Company (Business)",
+   "options": "Company",
+   "reqd": 1
+  },
+  {
+   "description": "Flutterwave secret key (FLWSECK-… for live, FLWSECK-TEST-… for test). Used as the Bearer token for the v3 API.",
+   "fieldname": "secret_key",
+   "fieldtype": "Password",
+   "in_list_view": 1,
+   "label": "Secret Key",
+   "reqd": 1
+  },
+  {
+   "description": "Webhook URL to configure on the Flutterwave dashboard: {site}/api/method/payments.payment_gateways.flutterwave.webhook.flutterwave_webhook — the secret hash signs deliveries with HMAC-SHA256.",
+   "fieldname": "webhook_secret_hash",
+   "fieldtype": "Password",
+   "label": "Webhook Secret Hash"
+  },
+  {
+   "default": "0",
+   "description": "Informational: Flutterwave serves test and live keys from the same endpoint; the key prefix selects the environment.",
+   "fieldname": "sandbox",
+   "fieldtype": "Check",
+   "label": "Sandbox (Test Keys)"
+  },
+  {
+   "fieldname": "column_break_4",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "Verifies the secret key against the Flutterwave API without charging anyone.",
+   "fieldname": "test_connection",
+   "fieldtype": "Button",
+   "label": "Test Connection"
+  }
+ ],
+ "link_display_mode": "Search",
+ "links": [],
+ "modified": "2026-12-11 10:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Payment Gateways",
+ "name": "Flutterwave Settings",
+ "naming_rule": "By fieldname",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Accounts Manager",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "row_format": "Dynamic",
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}

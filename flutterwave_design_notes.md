@@ -1,10 +1,37 @@
 # Flutterwave Card Payments — Design Notes
 
-Status: design only (2026-12-11). Nothing implemented yet.
+Status: **implemented** (2026-12-11) on `feat/flutterwave-card-payments` — 10/10 unit tests
+green; live-HTTP webhook verification passed on payments-local; real-key sandbox e2e pending
+Flutterwave test credentials. See **Implementation status** below for deviations from this plan.
 Provider decision: **Flutterwave first** (user, 2026-12-11); Paystack held as the alternative.
 POS trigger decision: **option A** — webform/checkout-link first (user, 2026-12-11); the POS
 button + QR (option B) is a planned follow-up.
 Companion to the shipped M-Pesa work (`mpesa_payment_flow.md`) and `airtel_money_design_notes.md`.
+
+## Implementation status (2026-12-11)
+
+Built independence-first: **all-new files, zero edits to shipped M-Pesa code**. Deviations
+from the plan above:
+
+1. **Webhook receiver lives in `payments/payment_gateways/flutterwave/webhook.py`**, not in
+   `payments/callback.py` — adding to callback.py would have touched a shipped file; a
+   sibling module keeps the connector fully additive. Everything else about the receiver
+   follows the callback.py pattern (log-first, commit-immediately, hand to handler).
+2. **No POS Profile creation in v1.** `ensure_pos_profile_for_company` hardcodes the
+   "{company} M-Pesa" profile name, so it was deliberately not reused; option A delivers
+   cards through the checkout-link/webform flow with no POS Profile. The option B POS
+   button will bring its own profile handling.
+3. **Key discovery — ERPNext does the glue for free.** `PaymentRequest.set_payment_request_url`
+   (`payment_request.py:589`) calls the gateway's `get_payment_url(**{amount, currency,
+   payer_email, reference_doctype, reference_docname, ...})` on PR save, so a card Payment
+   Request gets its checkout URL + Integration Request automatically. No consumer-facing
+   API was needed for the basic flow.
+4. `create_mode_of_payment` is imported from `mpesa_settings.py` as a generic helper (it
+   has no M-Pesa specifics); the `payments/utils` move was not done — out of scope.
+5. `check_payment_status` verify-polling extension deferred to the follow-up (webhooks are
+   the v1 settlement path).
+6. Webhook payload parsing is defensive (`event` or `type` key); the verify API is the
+   source of truth, so the exact webhook shape is not load-bearing.
 
 ## Goal
 
@@ -199,21 +226,24 @@ gateway/account chain routes each to the correct connector.
   rejections never exposed to callers.
 - Redirect URLs constrained to the app's payment-success/cancel pages.
 
-## File map (what to build)
+## File map (as built)
 
+- `payments/payment_gateways/flutterwave/constants.py` — API base, verify path, terminal
+  failure statuses, event names
+- `payments/payment_gateways/flutterwave/connection.py` — `FlutterwaveConnector`
+  (create_payment → `POST /payments`, verify_transaction → `GET /v3/transactions/{id}/verify`)
+  + `verify_webhook_signature` (matches the `Signature` header against every configured
+  settings secret; Password fields need `get_password`, not `db.get_value`) + error helpers
+- `payments/payment_gateways/flutterwave/webhook.py` — `flutterwave_webhook` guest POST
+  receiver (deviation 1 above)
 - `payments/payment_gateways/doctype/flutterwave_settings/` —
-  `flutterwave_settings.json` / `.py` + `test_flutterwave_settings.py`
-- `payments/payment_gateways/flutterwave/` — `connection.py`, `constants.py`, urls
-  (mirror the `paymob/` package layout)
-- `payments/payment_gateways/doctype/flutterwave_payment_log/` — attempt/callback log
-  doctype (mirror `Mpesa Callback Log`)
-- `payments/callback.py` — add the `flutterwave_webhook` receiver
-- `payments/api.py` — extend `check_payment_status` (or a sibling) with verify polling
-- `payments/utils/` — move/generalise `create_mode_of_payment` +
-  `ensure_pos_profile_for_company` out of `mpesa_settings.py` (optional, flagged)
-- Flutterwave custom POS fields module for the option B follow-up
-  (pattern: `mpesa_custom_fields.py`)
-- `hooks.py` — no new scheduler if polling stays on-demand
+  `flutterwave_settings.json` / `.py` (+ module-level `settle_webhook_event`) +
+  `test_flutterwave_settings.py` (10 tests)
+- `payments/payment_gateways/doctype/flutterwave_payment_log/` — webhook log doctype
+  (mirrors `Mpesa Callback Log`)
+
+Not built in v1 (follow-ups): `payments/callback.py` receiver, `api.py` verify polling,
+`payments/utils` helper move, option B POS fields module.
 
 ## Test plan
 
@@ -227,9 +257,13 @@ gateway/account chain routes each to the correct connector.
 
 ## Open questions
 
-- Exact API shapes (checkout-URL response field, webhook payload/event names, verify
-  response) — verify against current Flutterwave developer docs; the docs site returned
-  404 to automated fetches on 2026-12-11.
+- Exact API shapes: `data.link` confirmed by implementation + tests; the webhook payload
+  event key is parsed defensively and the verify API decides settlement, so neither is
+  load-bearing. Real-key sandbox e2e still pending — note (verified 2026-12-11 from
+  Flutterwave's help center): **there is no separate test-account signup**; test mode is a
+  toggle in an existing dashboard account (Settings → API Keys → toggle on the Merchant
+  ID), and the webhook secret hash is set under Settings → Webhooks with separate hashes
+  possible for test/live.
 - Card-present (physical terminal) is out of scope — confirm the counter flow is
   QR/link-to-customer-phone.
 - Refunds in v1? (recommended: no)
