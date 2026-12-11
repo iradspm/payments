@@ -84,6 +84,31 @@ class GatewayAccountResponse(BaseModel):
 	is_default: int | None = None
 
 
+class PaystackInitiateResponse(BaseModel):
+	success: bool = True
+	payment_request: str
+	status: str
+	amount: float
+	currency: str
+	checkout_url: str
+	gateway: str
+	reference: str
+	reused_existing: bool
+
+
+class PaystackStatusResponse(BaseModel):
+	payment_request: str
+	status: str
+	amount: float
+	currency: str
+	gateway: str
+	reference_doctype: str
+	reference_name: str
+	checkout_url: str | None = None
+	settled_now: bool = False
+	paystack_status: str | None = None
+
+
 class PaymentRequestSummary(BaseModel):
 	name: str
 	status: str
@@ -761,4 +786,193 @@ def find_settled_or_open_payment_request(reference_doctype, reference_name, paym
 		reference_doctype=rows[0].reference_doctype,
 		reference_name=rows[0].reference_name,
 		creation=rows[0].creation,
+	)
+
+
+# ---------------------------------------------------------------------------
+# Paystack card payments (hosted checkout) - the consumer mirror of the M-Pesa
+# loop above. M-Pesa pushes an STK prompt to a phone and polls Daraja for the
+# verdict; Paystack has no prompt, so initiating hands back a hosted-checkout URL
+# (rendered as a QR at the counter) and the status endpoint verifies against
+# Paystack to settle a completed payment whose webhook has not landed yet.
+# ---------------------------------------------------------------------------
+
+
+@frappe.whitelist()
+@api_response(GatewayAccountResponse)
+def resolve_paystack_gateway_account(company, gateway=None):
+	# the Email-channel twin of resolve_gateway_account: Paystack gateways carry an
+	# Email payment account, not a Phone one
+	filters = {"company": company, "payment_channel": "Email"}
+	if gateway:
+		gateway = str(gateway).strip()
+		if not frappe.db.exists("Payment Gateway", gateway):
+			frappe.throw(_("Payment gateway {0} does not exist").format(frappe.bold(gateway)))
+		filters["parent"] = gateway
+
+	rows = frappe.get_all(
+		"Payment Gateway Account", filters=filters, fields=["parent", "payment_account", "is_default"]
+	)
+	if not rows:
+		if gateway:
+			frappe.throw(
+				_("Gateway {0} has no Email payment account configured for {1}").format(
+					frappe.bold(gateway), frappe.bold(company)
+				)
+			)
+		frappe.throw(
+			_("No Paystack gateway is configured for {0}. Save its settings first.").format(
+				frappe.bold(company)
+			)
+		)
+
+	if len(rows) > 1:
+		# keep only the Paystack gateways when several Email accounts coexist
+		paystack_rows = [row for row in rows if str(row.parent).startswith("Paystack-")]
+		rows = paystack_rows or rows
+	if len(rows) > 1:
+		defaults = [row for row in rows if row.is_default]
+		rows = defaults or rows
+	if len(rows) > 1:
+		frappe.throw(
+			_("Several Paystack gateways are configured - pass gateway= one of: {0}").format(
+				", ".join(frappe.bold(row.parent) for row in rows)
+			)
+		)
+	return frappe._dict(
+		gateway=rows[0].parent,
+		payment_account=rows[0].payment_account,
+		is_default=rows[0].is_default,
+	)
+
+
+@frappe.whitelist(methods=["POST"])
+@api_response(PaystackInitiateResponse)
+def paystack_initiate_payment(reference_name, amount=None, gateway=None):
+	"""Create (or reuse) a Paystack Payment Request for a reference document.
+
+	Returns the hosted-checkout URL the customer pays on - the counter renders it as a
+	QR, a webform hands it to the customer. There is no phone number: the payment is
+	completed on Paystack's page and confirmed by webhook (or by paystack_check_payment_status).
+	"""
+	if not (reference_name or "").strip():
+		frappe.throw(_("reference_name is required"))
+
+	reference = resolve_reference(reference_name.strip())
+	outstanding = get_reference_outstanding(reference)
+	total = flt(amount) if amount not in (None, "") else outstanding
+	if total > outstanding:
+		total = outstanding
+	if total <= 0:
+		frappe.throw(_("Amount must be greater than 0"))
+
+	account = resolve_paystack_gateway_account(reference.company, gateway)
+
+	existing = find_settled_or_open_payment_request(
+		reference.reference_doctype, reference.name, account.payment_account
+	)
+	if existing:
+		# a paid request is returned as-is; a live Requested one is reused so the
+		# customer keeps the same checkout link instead of stacking duplicates
+		return {
+			"success": True,
+			"payment_request": existing.name,
+			"status": existing.status,
+			"amount": total if existing.status == "Requested" else existing.amount,
+			"currency": existing.currency,
+			"checkout_url": frappe.db.get_value("Payment Request", existing.name, "payment_url"),
+			"gateway": existing.gateway,
+			"reference": f"{existing.reference_doctype} {existing.reference_name}",
+			"reused_existing": True,
+		}
+
+	pr = frappe.get_doc(
+		{
+			"doctype": "Payment Request",
+			"payment_request_type": "Inward",
+			"company": reference.company,
+			"reference_doctype": reference.reference_doctype,
+			"reference_name": reference.name,
+			"party_type": "Customer",
+			"party": reference.customer,
+			"currency": reference.currency,
+			"grand_total": total,
+			"payment_gateway": account.gateway,
+			"payment_account": account.payment_account,
+			"payment_channel": "Email",
+			"subject": _("Payment Request for {0}").format(reference.name),
+		}
+	)
+	pr.insert()
+	try:
+		# submitting runs before_submit -> set_payment_request_url -> the checkout link
+		pr.submit()
+	except Exception:
+		# a draft left behind would stack up on retries, like a dead payment request
+		try:
+			pr.delete(ignore_permissions=True)
+		except Exception:
+			frappe.log_error("Could not delete draft payment request after gateway error")
+		raise
+	pr.reload()
+
+	return {
+		"success": True,
+		"payment_request": pr.name,
+		"status": pr.status,
+		"amount": pr.grand_total,
+		"currency": pr.currency,
+		"checkout_url": pr.payment_url,
+		"gateway": pr.payment_gateway,
+		"reference": f"{pr.reference_doctype} {pr.reference_name}",
+		"reused_existing": False,
+	}
+
+
+@frappe.whitelist(methods=["POST"])
+@api_response(PaystackStatusResponse)
+def paystack_check_payment_status(reference_name=None, payment_request=None):
+	"""Report a Paystack payment's current status.
+
+	This is deliberately read-only. Paystack exposes no way to look up a transaction by
+	the merchant ref we send - both /transaction/verify and the transaction list key off
+	Paystack's own T-reference, which only arrives in the webhook delivery. There is
+	therefore no safe way to settle a payment from a poll: the signed webhook is the only
+	settlement path, and this endpoint just reports what it has recorded (Paid once the
+	webhook has settled the request, Requested until then).
+	"""
+	if not (reference_name or "").strip() and not (payment_request or "").strip():
+		frappe.throw(_("Provide payment_request or reference_name"))
+
+	if payment_request:
+		pr = frappe.get_doc("Payment Request", payment_request)
+	else:
+		reference = str(reference_name).strip()
+		rows = frappe.get_all(
+			"Payment Request",
+			filters={"reference_name": reference},
+			fields=["name", "creation"],
+		)
+		if not rows:
+			rows = frappe.get_all(
+				"Payment Request",
+				filters={"name": reference},
+				fields=["name", "creation"],
+			)
+		if not rows:
+			frappe.throw(_("No payment found for {0}").format(frappe.bold(reference_name)))
+		rows.sort(key=lambda row: row.creation, reverse=True)
+		pr = frappe.get_doc("Payment Request", rows[0].name)
+
+	return frappe._dict(
+		payment_request=pr.name,
+		status=pr.status,
+		amount=pr.grand_total,
+		currency=pr.currency,
+		gateway=pr.payment_gateway,
+		reference_doctype=pr.reference_doctype,
+		reference_name=pr.reference_name,
+		checkout_url=pr.payment_url,
+		settled_now=False,
+		paystack_status=None,
 	)

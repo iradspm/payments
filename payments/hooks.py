@@ -34,6 +34,12 @@ app_license = "MIT"
 # doctype_tree_js = {"doctype" : "public/js/doctype_tree.js"}
 # doctype_calendar_js = {"doctype" : "public/js/doctype_calendar.js"}
 
+# POS counter QR flow for Paystack - the script handler for the injected
+# "Pay with Paystack" button on POS Invoice (additive; edits no shipped file)
+doctype_js = {
+	"POS Invoice": "public/js/paystack_pos_invoice.js",
+}
+
 # Home Pages
 # ----------
 
