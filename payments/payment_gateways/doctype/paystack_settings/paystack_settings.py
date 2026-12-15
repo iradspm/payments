@@ -133,9 +133,14 @@ class PaystackSettings(Document):
 		frappe.msgprint(_("Paystack accepted the secret key."), indicator="green")
 
 	def get_payment_url(self, **kwargs):
-		"""Hosted-checkout entry point for payment_webform; the Integration Request's
+		"""Checkout entry point for Payment Requests; the Integration Request's
 		name doubles as the transaction reference so a webhook delivery resolves
-		straight back to it."""
+		straight back to it.
+
+		With a public key the buyer pays on the site's own Inline JS checkout page
+		(paystack_checkout); without one the flow falls back to Paystack's hosted
+		checkout link.
+		"""
 		args = frappe._dict(kwargs)
 		currency = args.currency or "KES"
 		self.validate_transaction_currency(currency)
@@ -144,8 +149,20 @@ class PaystackSettings(Document):
 		if amount <= 0:
 			frappe.throw(_("Payment amount must be greater than 0."))
 
+		# the checkout page resolves the gateway from the request it is handed, so
+		# the settings name travels with the request data
+		args.paystack_settings = self.name
 		integration_request = create_request_log(args, service_name="Paystack")
 		reference = integration_request.name
+
+		public_key = (self.public_key or "").strip()
+		if public_key:
+			# Inline JS checkout: the page opens Paystack's popup with the public
+			# key and the buyer never leaves this site. The transaction is
+			# initialized in the browser, so there is no initialize call here -
+			# the signed webhook settles against metadata.integration_request
+			# exactly as it does for the hosted checkout.
+			return f"{self.get_base_url()}/paystack_checkout?token={reference}"
 
 		try:
 			data = PaystackConnector(self.get_password("secret_key")).initialize_transaction(

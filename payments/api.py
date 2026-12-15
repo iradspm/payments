@@ -790,11 +790,12 @@ def find_settled_or_open_payment_request(reference_doctype, reference_name, paym
 
 
 # ---------------------------------------------------------------------------
-# Paystack card payments (hosted checkout) - the consumer mirror of the M-Pesa
+# Paystack card payments - the consumer mirror of the M-Pesa
 # loop above. M-Pesa pushes an STK prompt to a phone and polls Daraja for the
-# verdict; Paystack has no prompt, so initiating hands back a hosted-checkout URL
-# (rendered as a QR at the counter) and the status endpoint verifies against
-# Paystack to settle a completed payment whose webhook has not landed yet.
+# verdict; Paystack has no prompt, so initiating hands back a checkout URL
+# (the site's own Inline JS checkout page when a public key is set, otherwise
+# Paystack's hosted page - rendered as a QR at the counter) and the status
+# endpoint reports what has been recorded; the signed webhook settles the payment.
 # ---------------------------------------------------------------------------
 
 
@@ -851,9 +852,11 @@ def resolve_paystack_gateway_account(company, gateway=None):
 def paystack_initiate_payment(reference_name, amount=None, gateway=None):
 	"""Create (or reuse) a Paystack Payment Request for a reference document.
 
-	Returns the hosted-checkout URL the customer pays on - the counter renders it as a
-	QR, a webform hands it to the customer. There is no phone number: the payment is
-	completed on Paystack's page and confirmed by webhook (or by paystack_check_payment_status).
+	Returns the checkout URL the customer pays on - the site's own Inline JS checkout
+	page when the gateway has a public key, otherwise Paystack's hosted page. The
+	counter renders it as a QR, a webform hands it to the customer. There is no phone
+	number: the payment is confirmed by the signed webhook (paystack_check_payment_status
+	only reports what has been recorded).
 	"""
 	if not (reference_name or "").strip():
 		frappe.throw(_("reference_name is required"))

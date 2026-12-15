@@ -1,0 +1,84 @@
+{% extends "templates/web.html" %}
+
+{% block title %} {{ _("Complete Payment") }} {% endblock %}
+
+{%- block header -%}
+{%- endblock -%}
+
+{% block script %}
+<script src="https://js.paystack.co/v1/inline.js"></script>
+<script>{% include "templates/includes/paystack_checkout.js" %}</script>
+{% endblock %}
+
+{%- block page_content -%}
+
+<div class="paystack-checkout">
+	{% if state == "ready" %}
+	<div class="paystack-card">
+		<h4 class="text-center mb-2">{{ _("Complete Payment") }}</h4>
+		{% if description %}
+		<p class="text-center text-muted mb-4">{{ description }}</p>
+		{% endif %}
+		<div class="text-center mb-4">
+			<div class="text-muted" style="font-size:13px;">{{ _("Amount") }}</div>
+			<div class="paystack-amount">{{ amount_display }}</div>
+		</div>
+		<button type="button" id="paystack-pay-button" class="btn btn-primary btn-block">
+			{{ _("Pay") }} {{ amount_display }}
+		</button>
+		<p id="paystack-status" class="text-center mt-3 mb-0" hidden></p>
+		<p class="text-center text-muted mt-3 mb-0" style="font-size:12px;">
+			{{ _("Payments are processed securely by Paystack.") }}
+		</p>
+	</div>
+	{% elif state == "paid" %}
+	<div class="paystack-card">
+		<div class="text-center">
+			<div class="paystack-amount mb-2">{{ _("Payment Complete") }}</div>
+			<p class="text-muted mb-0">{{ _("This payment has already been completed. Thank you.") }}</p>
+		</div>
+	</div>
+	{% else %}
+	<div class="paystack-card">
+		<div class="text-center">
+			<div class="paystack-amount mb-2">{{ _("Link Not Active") }}</div>
+			<p class="text-muted mb-0">
+				{{ _("This payment link is no longer active. Please ask the merchant for a new payment link.") }}
+			</p>
+		</div>
+	</div>
+	{% endif %}
+</div>
+
+{% endblock %}
+
+{% block style %}
+<style>
+	.paystack-checkout {
+		max-width: 440px;
+		margin: 48px auto;
+		padding: 0 16px;
+	}
+
+	.paystack-card {
+		border: 1px solid #d1d8dd;
+		border-radius: 8px;
+		padding: 32px 24px;
+		background: #ffffff;
+	}
+
+	.paystack-amount {
+		font-size: 28px;
+		font-weight: 600;
+		line-height: 1.3;
+	}
+
+	#paystack-status.text-danger {
+		color: #e74c3c;
+	}
+
+	#paystack-status.text-success {
+		color: #2e9b6b;
+	}
+</style>
+{% endblock %}

@@ -9,6 +9,12 @@ rejected as a no-op**. Forged and unsigned deliveries are logged `Rejected`. See
 `paystack_test_run.md` for how to run the suite and `paystack_rest_api.md` for the
 consumer endpoints.
 
+**Inline JS checkout added 2026-12-15** (see "Inline JS checkout page" below): with a
+`public_key` set, buyers pay on the site's own checkout page instead of being sent to
+Paystack's hosted page. The settings module now runs 20 tests (was 16) and the POS module
+7, all green; the page was verified over HTTP on payments-local for the ready, paid, and
+closed states. The webhook settlement path is unchanged.
+
 Paystack is the **second** card gateway option, added alongside Flutterwave
 (`flutterwave_design_notes.md`). It mirrors that connector's shape — same routing chain
 and same settlement discipline — so this note only records what is Paystack-specific or
@@ -82,15 +88,19 @@ endpoint does accept.
   (`test_paystack_settings.py`, `test_paystack_pos.py`)
 - `payments/payment_gateways/doctype/paystack_payment_log/` — webhook log doctype
 - `payments/public/js/paystack_pos_invoice.js` — the POS counter screen handler
+- `payments/templates/pages/paystack_checkout.py` + `paystack_checkout.html` +
+  `payments/templates/includes/paystack_checkout.js` — the Inline JS checkout page
 - `payments/api.py` — `paystack_initiate_payment` / `paystack_check_payment_status` /
   `resolve_paystack_gateway_account` (the consumer REST surface)
 
 ## POS counter QR flow
 
 The counter flow mirrors the M-Pesa phone flow's shape, not its mechanism: M-Pesa pushes an
-STK prompt to the customer's handset, while Paystack hands the customer a hosted-checkout
-link that the counter renders as a QR (plus a copy-link fallback). Both settle through a
-Payment Request, so the webhook's verified settlement path is reused unchanged.
+STK prompt to the customer's handset, while Paystack hands the customer a checkout link
+that the counter renders as a QR (plus a copy-link fallback). That link is the site's own
+Inline JS checkout page when the gateway has a `public_key`, otherwise Paystack's hosted
+page. Both settle through a Payment Request, so the webhook's verified settlement path is
+reused unchanged.
 
 - `paystack_pos_custom_fields.py` injects a hidden `pay_with_paystack` Button on POS Invoice
   and a POS Settings `invoice_field` (the same slot M-Pesa's request button uses). A Frappe
@@ -104,6 +114,44 @@ Payment Request, so the webhook's verified settlement path is reused unchanged.
   Invoice's owner; `paystack_pos_invoice.js` listens for it and closes the order. The
   Integration Request references a Payment Request (webform/desk) or the POS Invoice
   directly (counter), so `resolve_pos_invoice_name` follows both shapes.
+
+## Inline JS checkout page (2026-12-15)
+
+Paystack's hosted checkout URL is always `checkout.paystack.com` — it cannot be
+white-labelled or moved to a custom domain. To keep buyers on the site's own domain, the
+gateway can instead hand out an **Inline JS checkout page**: `get_payment_url` returns
+`<base_url>/paystack_checkout?token=<IR name>` when the settings carry a `public_key`, and
+that guest page opens Paystack's popup over the merchant's page.
+
+- **Why it is safe:** the card form itself is a Paystack-hosted iframe (`js.paystack.co/v1/inline.js`),
+  so card data never touches this server and the site stays out of PCI scope. What the
+  site controls is the page around it — URL, amount display, copy, and the
+  success/cancel flow. Paystack's branding inside the iframe cannot be removed.
+- **No server initialize call.** In the Inline flow the transaction is initialized
+  client-side by the popup with the public key, so `get_payment_url` skips
+  `/transaction/initialize` entirely (no duplicate or orphan transaction). The
+  Integration Request is still created server-side; the popup carries
+  `metadata.integration_request = <IR name>`, which Paystack echoes back in the webhook's
+  `data.metadata` — so `settle_webhook_event` resolves and settles exactly as for the
+  hosted checkout. **Settlement discipline is unchanged:** the signed webhook remains the
+  only settlement path.
+- **Fallback:** when `public_key` is empty, `get_payment_url` falls back to the hosted
+  `authorization_url` as before, so existing setups keep working.
+- **Guest reads use `frappe.db.get_value`** (skips permission checks): the page runs as
+  Guest and the Payment Request behind the token is not guest-readable.
+- **State guards (`paystack_checkout.resolve_state`):** only a `Queued` Integration
+  Request whose Payment Request is neither `Paid` nor `Cancelled` offers the popup. A
+  settled request renders "Payment Complete"; a cancelled/failed one renders "Link Not
+  Active". This matters because the webhook settles `Queued` requests only — re-charging
+  against a completed or cancelled request would take money the site never books. The POS
+  retry rule cancels the Payment Request while its Integration Request can still sit
+  `Queued`, so the page follows the Payment Request's own status as well.
+- **Files:** `payments/templates/pages/paystack_checkout.py` (controller),
+  `paystack_checkout.html` (template), `payments/templates/includes/paystack_checkout.js`
+  (the `PaystackPop.setup` driver). The `public_key` field lives on Paystack Settings.
+- **Trade-off:** a bad public key or amount error now surfaces inside the popup rather
+  than as an early server error from a initialize call. The `test_connection` button still
+  validates the secret key.
 
 ## Verify-on-poll is not possible (found via live API test, 2026-12-11)
 
@@ -119,10 +167,12 @@ safe way to settle from a poll. `paystack_check_payment_status` is deliberately 
 ## Settings fields
 
 `payment_gateway_name` (autoname), `company` (required), `secret_key` (Password — also
-signs webhooks), `sandbox` (informational), `base_url` (optional — the public base URL
-Paystack's webhooks and the buyer's post-payment redirect land on; for sites behind a
-proxy or reached internally, where the request-derived address is wrong; defaults to the
-site address when empty), `webhook_url` (read-only, populated in `validate()` from
+signs webhooks), `public_key` (optional Data — the `pk_` key; when set, `get_payment_url`
+hands out the site's own Inline JS checkout page instead of Paystack's hosted page, see
+"Inline JS checkout page"), `sandbox` (informational), `base_url` (optional — the public
+base URL Paystack's webhooks and the buyer's post-payment redirect land on; for sites
+behind a proxy or reached internally, where the request-derived address is wrong; defaults
+to the site address when empty), `webhook_url` (read-only, populated in `validate()` from
 `base_url` with the exact URL to paste into the Paystack dashboard), and a
 `test_connection` button (wired in `paystack_settings.js` — a Button field invokes the
 script handler with the same fieldname, which calls the whitelisted server method).
