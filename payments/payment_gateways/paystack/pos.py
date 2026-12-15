@@ -5,9 +5,11 @@
 
 # The counter flow mirrors the M-Pesa phone flow's shape, not its mechanism: M-Pesa
 # pushes an STK prompt to the customer's handset, while Paystack hands the customer a
-# hosted-checkout link that the counter renders as a QR (plus a copy-link fallback).
-# Both settle through a Payment Request, so the webhook's verified settlement path is
-# reused unchanged - this module only builds the request and returns its payment_url.
+# checkout link that the counter renders as a QR (plus a copy-link fallback). That link
+# is the site's own Inline JS checkout page when the gateway has a public key, otherwise
+# Paystack's hosted page. Both settle through a Payment Request, so the webhook's
+# verified settlement path is reused unchanged - this module only builds the request and
+# returns its payment_url.
 
 import frappe
 from frappe import _

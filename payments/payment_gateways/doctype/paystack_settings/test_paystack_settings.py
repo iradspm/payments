@@ -3,7 +3,7 @@
 
 import hashlib
 import hmac
-from json import dumps
+from json import dumps, loads
 from unittest.mock import Mock, patch
 
 import frappe
@@ -145,6 +145,139 @@ class TestPaystackSettings(PaymentsTestSuite):
 		self.assertEqual(ir.reference_doctype, "Sales Invoice")
 		self.assertEqual(kwargs["amount"], 100)
 		self.assertEqual(kwargs["currency"], "KES")
+
+	def test_get_payment_url_returns_inline_page_when_public_key_set(self):
+		doc = frappe.get_doc("Paystack Settings", "_Test")
+		doc.public_key = "pk_test_123"
+		doc.base_url = "https://pay.example.com"
+		doc.save()
+
+		with patch(
+			"payments.payment_gateways.doctype.paystack_settings.paystack_settings.PaystackConnector"
+		) as mock_connector:
+			url = doc.get_payment_url(
+				amount=100,
+				currency="KES",
+				title="Test payment",
+				description="Unit test",
+				reference_doctype="Sales Invoice",
+				reference_docname="ACC-SINV-2026-00001",
+				payer_email="buyer@example.com",
+				payer_name="Test Buyer",
+			)
+
+		# the hosted initialize endpoint is never called - the checkout page
+		# initializes the transaction in the browser with the public key
+		mock_connector.assert_not_called()
+		self.assertTrue(url.startswith("https://pay.example.com/paystack_checkout?token="))
+		token = url.split("token=")[1]
+		ir = frappe.get_doc("Integration Request", token)
+		self.assertEqual(ir.integration_request_service, "Paystack")
+		# the checkout page resolves the gateway from the request data
+		self.assertEqual(loads(ir.data)["paystack_settings"], "_Test")
+
+	def test_checkout_page_context_is_ready_for_a_live_request(self):
+		from payments.templates.pages import paystack_checkout
+
+		token = self.create_inline_checkout_request()
+		context = self.render_page_context(paystack_checkout, token)
+
+		self.assertEqual(context.state, "ready")
+		self.assertEqual(context.public_key, "pk_test_123")
+		self.assertEqual(context.currency, "KES")
+		# Paystack charges in the currency's subunit - KES 100 is 10000
+		self.assertEqual(context.amount_subunit, 10000)
+		self.assertEqual(context.amount_display, "KES 100.00")
+		self.assertEqual(context.token, token)
+
+	def test_checkout_page_state_follows_the_request_status(self):
+		from payments.templates.pages import paystack_checkout
+
+		token = self.create_inline_checkout_request()
+		states = {
+			"Completed": "paid",
+			"Cancelled": "closed",
+			"Failed": "closed",
+		}
+		for ir_status, expected in states.items():
+			frappe.db.set_value("Integration Request", token, "status", ir_status)
+			context = self.render_page_context(paystack_checkout, token)
+			self.assertEqual(context.state, expected, ir_status)
+
+	def test_checkout_page_refuses_a_cancelled_payment_request(self):
+		# the POS retry rule cancels the Payment Request while its Integration
+		# Request can still sit Queued - the page must follow the request's own status
+		from payments.templates.pages import paystack_checkout
+
+		doc = frappe.get_doc("Paystack Settings", "_Test")
+		doc.public_key = "pk_test_123"
+		doc.save()
+		si = create_sales_invoice(
+			qty=1,
+			rate=100,
+			company="ChapChap",
+			customer=TEST_CUSTOMER,
+			currency="KES",
+			debit_to="Debtors - ChapChap",
+			income_account="Sales - ChapChap",
+			cost_center="Main - ChapChap",
+		)
+		pr = make_payment_request(
+			dt="Sales Invoice",
+			dn=si.name,
+			mute_email=1,
+			submit_doc=1,
+			return_doc=1,
+			payment_gateway="Paystack-_Test",
+		)
+		self.test_prs.append(pr.name)
+		self.assertIn("/paystack_checkout?token=", pr.payment_url)
+		pr.cancel()
+
+		ir = frappe.get_last_doc("Integration Request", {"integration_request_service": "Paystack"})
+		self.assertEqual(ir.status, "Queued")
+		context = self.render_page_context(paystack_checkout, ir.name)
+		self.assertEqual(context.state, "closed")
+
+	def render_page_context(self, page_module, token):
+		old_form_dict = getattr(frappe.local, "form_dict", None)
+		frappe.local.form_dict = frappe._dict({"token": token})
+		try:
+			context = frappe._dict()
+			page_module.get_context(context)
+			return context
+		finally:
+			frappe.local.form_dict = old_form_dict
+
+	def create_inline_checkout_request(self, amount=100):
+		doc = frappe.get_doc("Paystack Settings", "_Test")
+		doc.public_key = "pk_test_123"
+		doc.base_url = "https://pay.example.com"
+		doc.save()
+		# reference_docname is a dynamic link Frappe validates must exist, and
+		# validate_payment rejects a reference that resolves to a Paid Payment
+		# Request - a submitted (unpaid) Sales Invoice satisfies both
+		si = create_sales_invoice(
+			qty=1,
+			rate=amount,
+			company="ChapChap",
+			customer=TEST_CUSTOMER,
+			currency="KES",
+			debit_to="Debtors - ChapChap",
+			income_account="Sales - ChapChap",
+			cost_center="Main - ChapChap",
+		)
+		url = doc.get_payment_url(
+			amount=amount,
+			currency="KES",
+			title="ChapChap",
+			description="Invoice payment",
+			reference_doctype="Sales Invoice",
+			reference_docname=si.name,
+			payer_email="buyer@example.com",
+			payer_name="Test Buyer",
+		)
+		return url.split("token=")[1]
 
 	def test_get_payment_url_rejects_unsupported_currency(self):
 		with self.assertRaises(frappe.ValidationError):

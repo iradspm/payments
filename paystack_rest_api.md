@@ -3,10 +3,11 @@
 Direct REST endpoints for taking **card payments through Paystack**. The caller
 never names a Frappe doctype: pass the document being paid for — the endpoint
 resolves the company's Paystack gateway, creates and submits the Payment
-Request, and hands back a **hosted-checkout URL** the customer pays on (a card
-page, rendered as a QR at the counter or opened on any device). There is no
-phone number and no prompt: the payment is completed on Paystack's page and
-confirmed by Paystack's signed webhook.
+Request, and hands back a **checkout URL** the customer pays on. When the
+gateway has a `public_key` this is the site's own Inline JS checkout page;
+otherwise it is Paystack's hosted page. Either way it is a card page, rendered
+as a QR at the counter or opened on any device. There is no phone number and no
+prompt: the payment is confirmed by Paystack's signed webhook.
 
 Implemented in `payments/api.py`. The M-Pesa guide (`mpesa_rest_api.md`) covers
 the STK-push loop; this is the card analogue. Both share `create_invoice` and
@@ -47,7 +48,7 @@ curl -X POST http://localhost:8001/api/method/payments.api.paystack_initiate_pay
   -H "Authorization: token <api_key>:<api_secret>" \
   -H "Content-Type: application/json" \
   -d '{"reference_name": "ACC-SINV-2026-00004"}'
-# → {"message": {"success": true, "payment_request": "ACC-PRQ-2026-00047", "checkout_url": "https://checkout.paystack.com/...", ...}}
+# → {"message": {"success": true, "payment_request": "ACC-PRQ-2026-00047", "checkout_url": "https://<site>/paystack_checkout?token=...", ...}}
 
 # 3. poll until Paid (the customer paying on the checkout page settles it via webhook)
 curl -X POST http://localhost:8001/api/method/payments.api.paystack_check_payment_status \
@@ -63,7 +64,10 @@ curl -X POST http://localhost:8001/api/method/payments.api.paystack_check_paymen
 1. **Paystack Settings** already saved for the company (this creates the
    Payment Gateway, its bank Account, and the Mode of Payment). The secret key
    is the one from the Paystack dashboard (`sk_test_…` or `sk_live_…` — the
-   prefix selects the environment; there is no separate sandbox URL).
+   prefix selects the environment; there is no separate sandbox URL). Optionally
+   set the **Public Key** (`pk_…`): when present, `paystack_initiate_payment`
+   returns the site's own Inline JS checkout URL instead of Paystack's hosted
+   page; when absent it falls back to the hosted checkout URL.
 2. **A webhook configured in the Paystack dashboard.** Paystack posts payment
    results to the site; the exact URL to paste is shown on the settings record
    (`webhook_url`, read-only). Without it the payment can never settle — see
@@ -94,9 +98,10 @@ Content-Type: application/json
 `POST /api/method/payments.api.paystack_initiate_payment`
 
 Creates (or reuses) the Payment Request for the reference document and returns
-the hosted-checkout URL. Submitting the request runs ERPNext's
-`set_payment_request_url`, which calls the gateway and gets the checkout link
-from Paystack's `transaction/initialize`.
+the checkout URL. Submitting the request runs ERPNext's
+`set_payment_request_url`, which calls the gateway: with a `public_key` set it
+hands out the site's own Inline JS checkout page, otherwise it gets a hosted
+checkout link from Paystack's `transaction/initialize`.
 
 ```bash
 curl -X POST http://localhost:8001/api/method/payments.api.paystack_initiate_payment \
@@ -145,9 +150,12 @@ Response:
 
 - `checkout_url` is the page the customer pays on — hand it to the customer,
   render it as a QR, or open it on a kiosk. The POS counter flow
-  (`pay_with_paystack`) does exactly this from the POS Invoice screen.
+  (`pay_with_paystack`) does exactly this from the POS Invoice screen. It is the
+  site's own Inline JS checkout page when the gateway has a `public_key`
+  (`https://<site>/paystack_checkout?token=...`), otherwise Paystack's hosted
+  page (`https://checkout.paystack.com/...`).
 - `status: "Requested"` means the checkout exists and is waiting for the
-  customer to pay on Paystack's page.
+  customer to pay on the checkout page.
 - **Idempotent:** calling again for the same reference + gateway returns the
   existing open/settled Payment Request (`reused_existing: true`) with the same
   checkout URL, instead of stacking a duplicate. A `Paid` request is returned
@@ -356,13 +364,17 @@ paystack_initiate_payment(reference_name, amount?, gateway?)
   → else create Payment Request (Inward, channel Email)
       submit → before_submit → set_payment_request_url → get_payment_url
         → Integration Request created (named after the IR itself)
-        → Paystack /transaction/initialize
-            ref = IR name, amount in subunits,
-            metadata.integration_request = IR name,
-            callback_url = <base_url>/payment-success?...
-        → payment_url = data.authorization_url
+        → public_key set?  (Inline JS checkout)
+            payment_url = <base_url>/paystack_checkout?token=<IR name>
+            (the page opens Paystack's popup client-side; no initialize call)
+          : hosted checkout
+            → Paystack /transaction/initialize
+                ref = IR name, amount in subunits,
+                metadata.integration_request = IR name,
+                callback_url = <base_url>/payment-success?...
+            → payment_url = data.authorization_url
       gateway failure → draft request deleted, exact error surfaced
-Customer pays on checkout.paystack.com/…
+Customer pays on the checkout page (site's Inline page or checkout.paystack.com/…)
   → Paystack POSTs the webhook → …webhook.paystack_webhook
       verifies the webhook signature (HMAC-SHA512 with the secret key)
       resolves the IR from data.metadata.integration_request
@@ -385,8 +397,9 @@ paystack_check_payment_status(...)   ← read-only at any time
   (`supported_currencies = ("KES",)`); a reference in another currency fails with
   the gateway's currency error.
 - **Card payments have no phone step.** Unlike M-Pesa there is no `phone_number`
-  parameter and no prompt to push — the customer types their card on Paystack's
-  page. The endpoint surface stays two calls: initiate, then poll status.
+  parameter and no prompt to push — the customer types their card on the checkout
+  page (the site's Inline JS page when a `public_key` is set, otherwise Paystack's
+  hosted page). The endpoint surface stays two calls: initiate, then poll status.
 - **Cancel** a submitted request with
   `POST /api/v2/document/<name>/method/cancel` if the customer abandons it.
 - **POS counter flow.** The same checkout, rendered as a QR on the POS screen,

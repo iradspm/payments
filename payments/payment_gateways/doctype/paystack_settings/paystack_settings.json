@@ -9,6 +9,7 @@
   "payment_gateway_name",
   "company",
   "secret_key",
+  "public_key",
   "sandbox",
   "base_url",
   "webhook_url",
@@ -37,6 +38,12 @@
    "in_list_view": 1,
    "label": "Secret Key",
    "reqd": 1
+  },
+  {
+   "description": "Public key (pk_...) from the Paystack dashboard. When set, buyers pay on the site's own checkout page instead of being redirected to Paystack's hosted page.",
+   "fieldname": "public_key",
+   "fieldtype": "Data",
+   "label": "Public Key"
   },
   {
    "default": "0",
