@@ -93,6 +93,7 @@ class MpesaConnector:
 		reference_code=None,
 		phone_number=None,
 		description=None,
+		transaction_type=None,
 	):
 		"""
 		This method uses Mpesa's Express API to initiate online payment on behalf of a customer.
@@ -122,6 +123,10 @@ class MpesaConnector:
 		time = str(datetime.datetime.now()).split(".")[0].replace("-", "").replace(" ", "").replace(":", "")
 		password = f"{business_shortcode!s}{passcode!s}{time}"
 		encoded = base64.b64encode(bytes(password, encoding="utf8"))
+		# CustomerPayBillOnline pays into a paybill; CustomerBuyGoodsOnline pays into a till.
+		# Callers that do not specify one keep the historical sandbox/live split.
+		if transaction_type is None:
+			transaction_type = "CustomerPayBillOnline" if self.env == "sandbox" else "CustomerBuyGoodsOnline"
 		payload = {
 			"BusinessShortCode": business_shortcode,
 			"Password": encoded.decode("utf-8"),
@@ -133,7 +138,7 @@ class MpesaConnector:
 			"CallBackURL": callback_url,
 			"AccountReference": reference_code,
 			"TransactionDesc": description,
-			"TransactionType": "CustomerPayBillOnline" if self.env == "sandbox" else "CustomerBuyGoodsOnline",
+			"TransactionType": transaction_type,
 		}
 		headers = {
 			"Authorization": f"Bearer {self.authentication_token}",

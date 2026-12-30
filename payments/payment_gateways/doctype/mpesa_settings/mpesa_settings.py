@@ -40,6 +40,21 @@ class MpesaSettings(Document):
 				title=_("Company Required"),
 			)
 
+		# the destination shortcode is mode-specific: a paybill gateway collects into the
+		# selected paybill, a till gateway into the till number - each mode must have its own
+		if not self.payment_mode:
+			self.payment_mode = "Till"
+		if self.payment_mode == "Paybill" and not self.paybill_number:
+			frappe.throw(
+				_("Select a Paybill Number for a paybill-based M-Pesa gateway."),
+				title=_("Paybill Required"),
+			)
+		if self.payment_mode == "Till" and not self.till_number:
+			frappe.throw(
+				_("Set the Till Number for a till-based M-Pesa gateway."),
+				title=_("Till Required"),
+			)
+
 	def validate_transaction_currency(self, currency):
 		if currency not in self.supported_currencies:
 			frappe.throw(
@@ -172,10 +187,26 @@ def generate_stk_push(**kwargs):
 		)
 
 		env = "production" if not mpesa_settings.sandbox else "sandbox"
-		# for sandbox, business shortcode is same as till number
-		business_shortcode = (
-			mpesa_settings.business_shortcode if env == "production" else mpesa_settings.till_number
-		)
+
+		# Paybill mode pushes a CustomerPayBillOnline prompt into the selected paybill;
+		# Till mode keeps the historical Buy-Goods behaviour into the till number.
+		if mpesa_settings.payment_mode == "Paybill":
+			if not mpesa_settings.paybill_number:
+				frappe.throw(
+					_("Select a Paybill Number before collecting paybill payments."),
+					title=_("Paybill Not Configured"),
+				)
+			# the paybill is both the authenticating shortcode and the payment destination
+			business_shortcode = mpesa_settings.paybill_number
+			reference_code = mpesa_settings.paybill_number
+			transaction_type = "CustomerPayBillOnline"
+		else:
+			# for sandbox, business shortcode is same as till number
+			business_shortcode = (
+				mpesa_settings.business_shortcode if env == "production" else mpesa_settings.till_number
+			)
+			reference_code = mpesa_settings.till_number
+			transaction_type = None  # connector falls back to the sandbox/live split
 
 		connector = MpesaConnector(
 			env=env,
@@ -190,9 +221,10 @@ def generate_stk_push(**kwargs):
 			amount=args.request_amount,
 			passcode=mpesa_settings.get_password("online_passkey"),
 			callback_url=callback_url,
-			reference_code=mpesa_settings.till_number,
+			reference_code=reference_code,
 			phone_number=mobile_number,
 			description="POS Payment",
+			transaction_type=transaction_type,
 		)
 	except Exception:
 		frappe.log_error("Mpesa Express Transaction Error")
@@ -349,10 +381,15 @@ def query_stk_push_status(payment_gateway, checkout_request_id):
 		mpesa_settings = frappe.get_doc("Mpesa Settings", payment_gateway[6:])
 
 		env = "production" if not mpesa_settings.sandbox else "sandbox"
-		# for sandbox, business shortcode is same as till number
-		business_shortcode = (
-			mpesa_settings.business_shortcode if env == "production" else mpesa_settings.till_number
-		)
+		# the query authenticates with the shortcode that initiated the push - the
+		# paybill in Paybill mode, the till/business shortcode otherwise
+		if mpesa_settings.payment_mode == "Paybill":
+			business_shortcode = mpesa_settings.paybill_number
+		else:
+			# for sandbox, business shortcode is same as till number
+			business_shortcode = (
+				mpesa_settings.business_shortcode if env == "production" else mpesa_settings.till_number
+			)
 
 		connector = MpesaConnector(
 			env=env,

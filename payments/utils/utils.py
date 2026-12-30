@@ -64,6 +64,42 @@ def after_install():
 	add_payment_gateway_account_child_columns()
 	make_custom_fields()
 	make_payments_erpnext_custom_fields()
+	seed_mpesa_paybills()
+
+
+# Common Kenyan bank paybill short codes customers can pay into. Seeded into the
+# Mpesa Paybill doctype so an Mpesa Settings in Paybill mode can pick one.
+SEED_MPESA_PAYBILLS = [
+	{"paybill_number": "247247", "paybill_name": "Equity Bank", "bank": "Equity Bank"},
+	{"paybill_number": "522522", "paybill_name": "KCB Bank", "bank": "KCB Bank"},
+	{"paybill_number": "400200", "paybill_name": "NCBA Bank", "bank": "NCBA Bank"},
+	{"paybill_number": "880100", "paybill_name": "Co-Operative Bank", "bank": "Co-Operative Bank"},
+	{"paybill_number": "303030", "paybill_name": "Absa Bank Kenya", "bank": "Absa Bank Kenya"},
+	{"paybill_number": "222111", "paybill_name": "Family Bank", "bank": "Family Bank"},
+	{"paybill_number": "329329", "paybill_name": "Standard Chartered Bank", "bank": "Standard Chartered Bank"},
+	{"paybill_number": "542542", "paybill_name": "I&M Bank", "bank": "I&M Bank"},
+]
+
+
+def seed_mpesa_paybills():
+	"""Idempotently seed the common Kenyan bank paybills into Mpesa Paybill.
+
+	Skips any paybill number that already exists, so repeated migrates never stack
+	duplicates and a site that has customised or removed a row is left alone. Wired
+	into after_migrate (not patches.txt) because fresh sites mark unrun patches as
+	completed without executing them.
+	"""
+	if not frappe.db.exists("DocType", "Mpesa Paybill"):
+		return
+
+	for row in SEED_MPESA_PAYBILLS:
+		if frappe.db.exists("Mpesa Paybill", row["paybill_number"]):
+			continue
+		try:
+			frappe.get_doc({"doctype": "Mpesa Paybill", **row}).insert(ignore_permissions=True)
+		except frappe.DuplicateEntryError:
+			# a concurrent migrate seeded the same row
+			continue
 
 
 def add_payment_gateway_account_child_columns():
