@@ -98,7 +98,18 @@ class TestMpesaSettings(PaymentsTestSuite):
 		frappe.db.sql("delete from `tabMpesa Callback Log`")
 		# delete only this module's settings - a blanket wipe would orphan the site's
 		# real gateways, whose account rows then hijack gateway resolution
-		for name in ("_Test", "_Account Balance", "Payment", "Express", "ChapChap KES", "_Paybill", "_PaybillNoNumber"):
+		for name in (
+			"_Test",
+			"_Account Balance",
+			"Payment",
+			"Express",
+			"ChapChap KES",
+			"_Paybill",
+			"_PaybillNoNumber",
+			"_ProdNoShortcode",
+			"_ProdLegacy",
+			"ChapChap PB",
+		):
 			if frappe.db.exists("Mpesa Settings", name):
 				frappe.delete_doc("Mpesa Settings", name, ignore_permissions=True)
 			gateway = f"Mpesa-{name}"
@@ -285,6 +296,115 @@ class TestMpesaSettings(PaymentsTestSuite):
 		doc.paybill_number = None
 		doc.till_number = None
 		self.assertRaises(frappe.ValidationError, doc.save)
+
+	def test_production_gateway_requires_business_shortcode(self, mock_stk_push, mock_get_account_balance):
+		# a live gateway authenticates with the passkey's shortcode - without it Daraja
+		# rejects every push, so the save itself must refuse
+		self.assertRaises(
+			frappe.ValidationError,
+			create_mpesa_settings,
+			payment_gateway_name="_ProdNoShortcode",
+			sandbox=0,
+		)
+
+	def test_stk_push_names_the_missing_shortcode(self, mock_stk_push, mock_get_account_balance):
+		# a legacy production doc saved before the shortcode was enforced must surface
+		# the missing setting by name, not the generic configuration error
+		doc = frappe.get_doc(
+			{
+				"doctype": "Mpesa Settings",
+				"sandbox": 0,
+				"payment_gateway_name": "_ProdLegacy",
+				"company": "Wind Power LLC",
+				"consumer_key": "5sMu9LVI1oS3oBGPJfh3JyvLHwZOdTKn",
+				"consumer_secret": "VI1oS3oBGPJfh3JyvLHw",
+				"online_passkey": "LVI1oS3oBGPJfh3JyvLHwZOd",
+				"till_number": "174379",
+			}
+		)
+		# db_insert skips validate - that is exactly the legacy state the guard must catch
+		doc.db_insert()
+		try:
+			with self.assertRaises(frappe.ValidationError) as ctx:
+				generate_stk_push(
+					payment_gateway="Mpesa-_ProdLegacy",
+					callback_token="token",
+					request_amount=100,
+					sender="0712345678",
+				)
+			self.assertIn("Business Shortcode", str(ctx.exception))
+		finally:
+			frappe.delete_doc("Mpesa Settings", "_ProdLegacy", ignore_permissions=True)
+
+	def test_payment_mode_resolves_the_mpesa_gateway(self, mock_stk_push, mock_get_account_balance):
+		from payments.api import normalize_payment_mode, resolve_gateway_for_mpesa_mode
+
+		ensure_test_paybill(paybill_number="999999", paybill_name="_Test Paybill")
+		create_mpesa_settings(
+			payment_gateway_name="_Paybill",
+			payment_mode="Paybill",
+			paybill_number="999999",
+			account_number="EQ",
+		)
+
+		# the selector is case-insensitive and picks the gateway saved for the mode
+		self.assertEqual(normalize_payment_mode("paybill"), "Paybill")
+		self.assertEqual(
+			resolve_gateway_for_mpesa_mode("Wind Power LLC", None, "Paybill"), "Mpesa-_Paybill"
+		)
+
+		# Wind Power runs three till gateways - the Till selector must not guess
+		# between them and says so instead
+		with self.assertRaises(frappe.ValidationError):
+			resolve_gateway_for_mpesa_mode("Wind Power LLC", None, "Till")
+
+		# an explicit gateway that contradicts the mode is refused
+		with self.assertRaises(frappe.ValidationError):
+			resolve_gateway_for_mpesa_mode("Wind Power LLC", "Mpesa-Payment", "Paybill")
+
+		# a company without that mode's gateway is told so specifically
+		with self.assertRaises(frappe.ValidationError):
+			resolve_gateway_for_mpesa_mode("ChapChap", None, "Paybill")
+
+		# an unknown mode is rejected outright
+		with self.assertRaises(frappe.ValidationError):
+			normalize_payment_mode("BuyGoods")
+
+	@patch("payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.MpesaConnector")
+	def test_initiate_payment_payment_mode_selects_gateway(
+		self, mock_connector, mock_stk_push, mock_get_account_balance
+	):
+		from payments.api import initiate_payment
+
+		mock_stk_push.side_effect = generate_stk_push
+		mock_connector.return_value.stk_push.side_effect = (
+			lambda **kwargs: get_payment_request_response_payload(kwargs["amount"])
+		)
+		set_request(method="POST", base_url="https://pos.example.com")
+		ensure_test_paybill(paybill_number="999999", paybill_name="_Test Paybill")
+		create_mpesa_settings(
+			payment_gateway_name="ChapChap PB",
+			company="ChapChap",
+			payment_mode="Paybill",
+			paybill_number="999999",
+			account_number="EQ",
+		)
+		si = create_consumer_sales_invoice()
+
+		# the mode selector - not a gateway name - picks the paybill gateway
+		result = initiate_payment(
+			reference_name=si.name, phone_number="0742665816", payment_mode="paybill"
+		)
+		self.assertEqual(result["gateway"], "Mpesa-ChapChap PB")
+
+		# the push carries the paybill payload end to end
+		stk_kwargs = mock_connector.return_value.stk_push.call_args.kwargs
+		self.assertEqual(stk_kwargs["transaction_type"], "CustomerPayBillOnline")
+		self.assertEqual(stk_kwargs["reference_code"], "999999")
+		self.assertEqual(stk_kwargs["account_reference"], "EQ")
+
+		# cleanup: cancel the open request; tearDown wipes its queued IR
+		frappe.get_doc("Payment Request", result["payment_request"]).cancel()
 
 	def test_seed_mpesa_paybills_is_idempotent(self, mock_stk_push, mock_get_account_balance):
 		from payments.utils import seed_mpesa_paybills

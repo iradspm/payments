@@ -66,6 +66,13 @@ class MpesaSettings(Document):
 				_("Set the Till Number for a till-based M-Pesa gateway."),
 				title=_("Till Required"),
 			)
+		# a live gateway authenticates every STK request and query with the shortcode the
+		# online passkey belongs to - without it Daraja rejects the push outright
+		if not self.sandbox and not self.business_shortcode:
+			frappe.throw(
+				_("Set the Business Shortcode for a live M-Pesa gateway - it authenticates the STK request."),
+				title=_("Business Shortcode Required"),
+			)
 
 	def validate_transaction_currency(self, currency):
 		if currency not in self.supported_currencies:
@@ -205,6 +212,18 @@ def generate_stk_push(**kwargs):
 		business_shortcode = (
 			mpesa_settings.business_shortcode if env == "production" else mpesa_settings.till_number
 		)
+		if not business_shortcode:
+			# a legacy doc saved before the field was enforced would otherwise reach Daraja
+			# as an empty shortcode and come back as an opaque "Invalid BusinessShortCode"
+			frappe.throw(
+				_(
+					"The authenticating shortcode is not set on this gateway. Set the {0} for {1}."
+				).format(
+					"Business Shortcode" if env == "production" else "Till Number",
+					frappe.bold(mpesa_settings.name),
+				),
+				title=_("Shortcode Not Configured"),
+			)
 		account_reference = None
 
 		# Paybill mode pushes a CustomerPayBillOnline prompt into a third-party paybill: the
@@ -244,6 +263,9 @@ def generate_stk_push(**kwargs):
 			transaction_type=transaction_type,
 			account_reference=account_reference,
 		)
+	except frappe.ValidationError:
+		# configuration errors carry their own specific message - never genericise them
+		raise
 	except Exception:
 		frappe.log_error("Mpesa Express Transaction Error")
 		frappe.throw(

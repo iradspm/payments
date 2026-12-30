@@ -176,9 +176,70 @@ def api_response(response_model):
 	return decorator
 
 
+MPESA_PAYMENT_MODES = ("Till", "Paybill")
+
+
+def normalize_payment_mode(payment_mode):
+	"""Validate the M-Pesa mode selector and return it in its canonical casing."""
+	if payment_mode in (None, ""):
+		return None
+	mode = str(payment_mode).strip().title()
+	if mode not in MPESA_PAYMENT_MODES:
+		frappe.throw(_("payment_mode must be one of: {0}").format(" / ".join(MPESA_PAYMENT_MODES)))
+	return mode
+
+
+def resolve_gateway_for_mpesa_mode(company, gateway, payment_mode):
+	"""Apply the payment_mode selector to the gateway choice.
+
+	The mode lives on the gateway - a company collecting both into a till and a
+	paybill runs one M-Pesa settings per mode - so the selector resolves to the
+	gateway saved for that mode, and a caller passing both selectors must not
+	contradict the gateway's own mode.
+	"""
+	if not payment_mode:
+		return gateway
+
+	if gateway:
+		gateway = str(gateway).strip()
+		if gateway.startswith("Mpesa-"):
+			actual = frappe.db.get_value("Mpesa Settings", gateway[len("Mpesa-") :], "payment_mode")
+			if actual and actual != payment_mode:
+				frappe.throw(
+					_(
+						"Gateway {0} collects via {1}, not {2} - drop payment_mode or pass the {1} gateway"
+					).format(frappe.bold(gateway), frappe.bold(actual), frappe.bold(payment_mode))
+				)
+		return gateway
+
+	gateways = [
+		"Mpesa-" + name
+		for name in frappe.get_all(
+			"Mpesa Settings",
+			filters={"company": company, "payment_mode": payment_mode},
+			pluck="name",
+		)
+	]
+	if not gateways:
+		frappe.throw(
+			_("No M-Pesa {0} gateway is configured for {1}.").format(
+				payment_mode.lower(), frappe.bold(company)
+			)
+		)
+	if len(gateways) > 1:
+		frappe.throw(
+			_("Several M-Pesa {0} gateways are configured - pass gateway= one of: {1}").format(
+				payment_mode.lower(), ", ".join(frappe.bold(gateway) for gateway in gateways)
+			)
+		)
+	return gateways[0]
+
+
 @frappe.whitelist(methods=["POST"])
 @api_response(InitiatePaymentResponse)
-def initiate_payment(reference_name, phone_number, amount=None, gateway=None, retry=None, cash_amount=None):
+def initiate_payment(
+	reference_name, phone_number, amount=None, gateway=None, retry=None, cash_amount=None, payment_mode=None
+):
 	if not (reference_name or "").strip():
 		frappe.throw(_("reference_name is required"))
 	if not (phone_number or "").strip():
@@ -190,6 +251,11 @@ def initiate_payment(reference_name, phone_number, amount=None, gateway=None, re
 
 	phone = normalize_phone_number(phone_number).phone_number
 	reference = resolve_reference(reference_name.strip())
+
+	# the mode selector resolves to the company's gateway saved for that mode;
+	# an explicit gateway still wins, but must not contradict the mode
+	payment_mode = normalize_payment_mode(payment_mode)
+	gateway = resolve_gateway_for_mpesa_mode(reference.company, gateway, payment_mode)
 
 	# the ceiling no payment may exceed is what is still owed on the reference -
 	# defaulting to it, and capping an explicit amount at it, stops a partially
