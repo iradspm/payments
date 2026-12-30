@@ -94,6 +94,7 @@ class MpesaConnector:
 		phone_number=None,
 		description=None,
 		transaction_type=None,
+		account_reference=None,
 	):
 		"""
 		This method uses Mpesa's Express API to initiate online payment on behalf of a customer.
@@ -127,6 +128,11 @@ class MpesaConnector:
 		# Callers that do not specify one keep the historical sandbox/live split.
 		if transaction_type is None:
 			transaction_type = "CustomerPayBillOnline" if self.env == "sandbox" else "CustomerBuyGoodsOnline"
+		# PartyB is the destination shortcode; AccountReference is the account number the
+		# payment is booked against. They coincide for tills but differ for paybills, where
+		# PartyB is the paybill and AccountReference a configured account number.
+		if account_reference is None:
+			account_reference = reference_code
 		payload = {
 			"BusinessShortCode": business_shortcode,
 			"Password": encoded.decode("utf-8"),
@@ -136,7 +142,7 @@ class MpesaConnector:
 			"PartyB": reference_code,
 			"PhoneNumber": int(phone_number),
 			"CallBackURL": callback_url,
-			"AccountReference": reference_code,
+			"AccountReference": account_reference,
 			"TransactionDesc": description,
 			"TransactionType": transaction_type,
 		}

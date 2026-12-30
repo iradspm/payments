@@ -19,7 +19,7 @@ class MpesaPaybill(Document):
 	# end: auto-generated types
 
 	def validate(self):
-		# the paybill number is the STK Push BusinessShortCode/PartyB, so it must be a
+		# the paybill number is the STK Push PartyB (the destination), so it must be a
 		# bare short code - Daraja rejects anything that is not digits
 		if self.paybill_number and not str(self.paybill_number).strip().isdigit():
 			frappe.throw(_("Paybill Number must be digits only (e.g. 247247)"))

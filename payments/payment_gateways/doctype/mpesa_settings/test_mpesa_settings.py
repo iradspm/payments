@@ -104,6 +104,9 @@ class TestMpesaSettings(PaymentsTestSuite):
 			gateway = f"Mpesa-{name}"
 			frappe.db.delete("Payment Gateway Account", {"parent": gateway})
 			frappe.db.delete("Payment Gateway", gateway)
+		# remove the dedicated test paybill (the seeded bank rows are left untouched)
+		if frappe.db.exists("Mpesa Paybill", "999999"):
+			frappe.delete_doc("Mpesa Paybill", "999999", ignore_permissions=True)
 		# mpesa settings adds this pos invoice only field to pos settings, so remove it before
 		# the invoice type is restored, else pos settings fails to validate for sales invoice
 		frappe.db.delete("POS Field", {"parent": "POS Settings", "fieldname": "request_for_payment"})
@@ -228,10 +231,14 @@ class TestMpesaSettings(PaymentsTestSuite):
 	def test_paybill_mode_pushes_customer_paybill_online(
 		self, mock_connector, mock_stk_push, mock_get_account_balance
 	):
-		# a paybill gateway must push a CustomerPayBillOnline prompt into the selected paybill
-		paybill = ensure_test_paybill()
+		# a paybill gateway must push a CustomerPayBillOnline prompt into the selected paybill;
+		# the account number is gateway configuration, so it lives on the settings doc
+		ensure_test_paybill(paybill_number="999999", paybill_name="_Test Paybill")
 		create_mpesa_settings(
-			payment_gateway_name="_Paybill", payment_mode="Paybill", paybill_number=paybill.paybill_number
+			payment_gateway_name="_Paybill",
+			payment_mode="Paybill",
+			paybill_number="999999",
+			account_number="EQ",
 		)
 
 		mock_stk_push.side_effect = generate_stk_push
@@ -244,10 +251,13 @@ class TestMpesaSettings(PaymentsTestSuite):
 		)
 
 		stk_push_kwargs = mock_connector.return_value.stk_push.call_args.kwargs
-		# the paybill is the destination (PartyB/AccountReference) and the authenticating shortcode
 		self.assertEqual(stk_push_kwargs["transaction_type"], "CustomerPayBillOnline")
-		self.assertEqual(stk_push_kwargs["reference_code"], paybill.paybill_number)
-		self.assertEqual(stk_push_kwargs["business_shortcode"], paybill.paybill_number)
+		# the paybill is the destination (PartyB), not the authenticating shortcode
+		self.assertEqual(stk_push_kwargs["reference_code"], "999999")
+		# the authenticating shortcode is ours - the till number stands in for it in sandbox
+		self.assertEqual(stk_push_kwargs["business_shortcode"], "174379")
+		# the account number goes to Daraja as-is - the paybill owner recognizes it
+		self.assertEqual(stk_push_kwargs["account_reference"], "EQ")
 
 	@patch("payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.MpesaConnector")
 	def test_till_mode_keeps_buy_goods_behaviour(

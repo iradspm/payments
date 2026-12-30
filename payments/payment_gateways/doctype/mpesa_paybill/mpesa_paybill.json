@@ -14,7 +14,6 @@
  ],
  "fields": [
   {
-   "description": "The paybill short code customers pay into, e.g. 247247 for Equity Bank. Used as the STK Push BusinessShortCode and AccountReference.",
    "fieldname": "paybill_number",
    "fieldtype": "Data",
    "in_list_view": 1,
