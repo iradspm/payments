@@ -4,7 +4,10 @@ Status: documentation for review (2026-12-09). Traced against the working tree
 of `apps/payments` (fork of frappe/payments, commit `c17e304`) and the
 ERPNext app on the same bench. Verified end-to-end on site `payments-local`.
 
-All line references are to the files as they exist today.
+Updated 2026-12-30 for **paybill collection** (branch `feat/mpesa-paybill-stk`):
+mode guards in §2, mode-dependent STK fields in §4, the new §4a paybill flow,
+and the callback receiver wiring in §1/§6. Line references were re-anchored
+where the update touched them and are historical elsewhere.
 
 ---
 
@@ -27,7 +30,8 @@ MpesaConnector.stk_push()                           [mpesa_connector.py]
 Customer's phone — STK prompt, enters M-Pesa PIN
    │
    ▼  Daraja calls back
-verify_transaction()?token=...                      [mpesa_settings.py:190]
+payments.callback.mpesa_stk_callback?token=...      [callback.py]
+   │  logs the callback (Mpesa Callback Log) → verify_transaction()
    │  token check → Integration Request → Payment Request → Paid
    ▼
 POS Invoice marked paid + mpesa_receipt_number written
@@ -47,6 +51,18 @@ Mode of Payment "Mpesa-<name>"  (type: Phone)
 ---
 
 ## 2. Phase 0 — One-time setup (Mpesa Settings save)
+
+Before `on_update` runs, `validate()` enforces the gateway's **payment mode**
+configuration, so a half-configured gateway can never reach Daraja:
+
+- **Paybill** mode requires a **Paybill Number** (from the Mpesa Paybill
+  directory, §4a) and an **Account Number** (≤ 12 chars — Daraja's
+  AccountReference limit, sent as-is).
+- **Till** mode requires a **Till Number**.
+- A **live** gateway (sandbox unchecked) requires the **Business Shortcode**
+  its online passkey belongs to — without it Daraja rejects every push with
+  an opaque `Invalid BusinessShortCode`, so the save refuses. A legacy doc
+  missing it also gets the missing setting named at push/query time.
 
 `MpesaSettings.on_update` (`mpesa_settings.py:43`) fires on every save. With
 the company-scoping fix (PR frappe/payments#319), it does four things, all
@@ -134,20 +150,28 @@ Result after setup, for company X:
        **sha256 hash** (`get_callback_token_hash`, `mpesa_settings.py:254`) on
        the payload — M-Pesa callbacks are unsigned, so the token in the
        callback URL is what authenticates them
-     - `generate_stk_push(...)` (`mpesa_settings.py:142`):
-       - callback URL = site address +
-         `/api/method/payments.payment_gateways.doctype.mpesa_settings.mpesa_settings.verify_transaction?token=<callback_token>`
-       - env = `production` unless the `sandbox` checkbox is set; in sandbox
-         the business shortcode is the **till number**
-       - phone sanitized to `254…` (`sanitize_mobile_number`, `mpesa_settings.py:184`)
+     - `generate_stk_push(...)`:
+       - callback URL = the settings' **STK Callback Base URL** (the site
+         address when unset) +
+         `/api/method/payments.callback.mpesa_stk_callback?token=<callback_token>`
+       - env = `production` unless the `sandbox` checkbox is set. The
+         authenticating **BusinessShortCode is always the merchant's own** —
+         the shortcode the online passkey belongs to (the till number stands
+         in for it in sandbox), never the third-party paybill
+       - mode-dependent destination fields:
+         - **Till**: `PartyB` = till number, `AccountReference` = till number,
+           `TransactionType` left to the connector (sandbox
+           `CustomerPayBillOnline` / live `CustomerBuyGoodsOnline`)
+         - **Paybill**: `PartyB` = the selected paybill, `AccountReference` =
+           the settings' **Account Number** (sent to Daraja as-is),
+           `TransactionType` = `CustomerPayBillOnline`
+       - phone sanitized to `254…` (`sanitize_mobile_number`)
        - `MpesaConnector.stk_push(...)` (`mpesa_connector.py`):
          - OAuth: `GET /oauth/v1/generate?grant_type=client_credentials`
            with HTTP Basic (consumer key / secret) → access token
          - `POST /mpesa/stkpush/v1/processrequest` with BusinessShortCode,
            base64(shortcode + passkey + timestamp), Amount, PhoneNumber,
-           CallBackURL, AccountReference (= till number),
-           TransactionType `CustomerPayBillOnline` (sandbox) /
-           `CustomerBuyGoodsOnline` (live)
+           CallBackURL, PartyB, AccountReference, TransactionType
      - `handle_api_response("CheckoutRequestID", ...)`
        (`mpesa_settings.py:124`) — creates an **Integration Request** named
        after the `CheckoutRequestID` (via `create_request_log`), storing the
@@ -155,18 +179,56 @@ Result after setup, for company X:
 
 ---
 
+## 4a. Paybill collection (CustomerPayBillOnline)
+
+A gateway configured for **Paybill** mode collects into a paybill instead of
+a till — the customer still answers an STK prompt, but the money lands in a
+paybill account:
+
+- **Mpesa Paybill** (`payments/payment_gateways/doctype/mpesa_paybill/`) is a
+  pure **directory** of supported paybills — number, name, bank, description.
+  It is seeded (idempotently, via `after_migrate`) with the common Kenyan
+  bank paybills: Equity 247247, KCB 522522, NCBA 400200, Co-op 880100, Absa
+  303030, Family 222111, StanChart 329329, I&M 542542. No gateway-specific
+  configuration lives on it.
+- **Mpesa Settings** carries the gateway configuration: `payment_mode`
+  (Till/Paybill, default Till), `paybill_number` (Link to Mpesa Paybill) and
+  `account_number` (mandatory in Paybill mode).
+- The paybill is typically a **third party's** (the bank's): the merchant's
+  own shortcode authenticates the request (`BusinessShortCode` + its passkey)
+  while the paybill travels as `PartyB`. The payment is booked against the
+  configured **Account Number** (`AccountReference`, sent as-is) — a number
+  the paybill owner recognizes, which is what makes the payment bookable.
+- **Money settlement is external**: Safaricom/bank sweeps move the funds; the
+  system records them. The account number is the reconciliation key, and each
+  push still carries its own `CheckoutRequestID` / `MpesaReceiptNumber` for
+  tying callbacks to Payment Requests.
+- A company collecting both ways runs **two Mpesa Settings** (one per mode,
+  same Daraja credentials), each with its own gateway account and ledger.
+- Over REST, `initiate_payment` accepts a `payment_mode` selector
+  (Till/Paybill) that resolves to the company's gateway saved for that mode
+  — see `mpesa_rest_api.md` §2.
+
+---
+
 ## 5. Phase 3 — Customer pays on their phone
 
 7. The customer's handset receives the **STK prompt** and enters their M-Pesa
    PIN. Daraja processes the payment and, on completion, POSTs the result to
-   the `CallBackURL` registered in step 6.
+   the `CallBackURL` registered in step 6 — the settings' STK Callback Base
+   URL + `/api/method/payments.callback.mpesa_stk_callback?token=...`.
 
 ---
 
 ## 6. Phase 4 — Callback and settlement
 
-8. `verify_transaction(**kwargs)` (`mpesa_settings.py:190`, whitelisted with
-   `allow_guest=True` — Daraja is an anonymous caller):
+8. The receiver (`payments/callback.py`, whitelisted with `allow_guest=True`
+   — Daraja is an anonymous caller) writes an **Mpesa Callback Log** row tied
+   to the settings' company, then hands the payload to
+   `verify_transaction(**kwargs)` (`mpesa_settings.py`, whitelisted with
+   `allow_guest=True`). Every callback is acknowledged with 200 once logged —
+   a forged or stale retry gets no value from repeated deliveries, and the
+   log keeps the evidence:
    - parses `Body.stkCallback`, reads `CheckoutRequestID`, loads the matching
      **Integration Request**
    - `validate_callback_token()` (`mpesa_settings.py:258`) — compares
@@ -207,6 +269,7 @@ Request → Paid, cashier notified in real time.
 | Property | Mechanism | Verified |
 |---|---|---|
 | Callback authenticity | sha256 token in callback URL vs stored hash, constant-time compare | forged callback → `AuthenticationError`, Integration Request stays `Queued` |
+| Callback audit trail | every callback logged to Mpesa Callback Log (company, settings, integration request) before settlement; acknowledged 200 once logged | forged callback logged as `Rejected`, changes nothing |
 | Replay protection | settlement only when status is `Queued` | replay after settlement is a no-op |
 | Partial payment | per-request amounts summed; settle only at `>= grand_total` | split-amount path covered by tests |
 | Company scoping | `company=` passed to the gateway hook (PR #319) | gateway account + Mode of Payment + POS Profile all under the selected company |
@@ -218,11 +281,13 @@ Request → Paid, cashier notified in real time.
 
 | File | Role |
 |---|---|
-| `payments/payment_gateways/doctype/mpesa_settings/mpesa_settings.py` | Settings doctype, controller methods, STK generation, callback handler |
-| `payments/payment_gateways/doctype/mpesa_settings/mpesa_connector.py` | Daraja HTTP client (OAuth, STK push, account balance) |
-| `payments/payment_gateways/doctype/mpesa_settings/mpesa_settings.json` | Settings fields incl. required `company` |
+| `payments/payment_gateways/doctype/mpesa_settings/mpesa_settings.py` | Settings doctype, controller methods, mode guards, STK generation, callback handler |
+| `payments/payment_gateways/doctype/mpesa_settings/mpesa_connector.py` | Daraja HTTP client (OAuth, STK push, STK push query, account balance) |
+| `payments/payment_gateways/doctype/mpesa_settings/mpesa_settings.json` | Settings fields incl. required `company`, `payment_mode`, `paybill_number`, `account_number` |
+| `payments/payment_gateways/doctype/mpesa_paybill/` | Paybill directory doctype (seeded bank paybills, §4a) |
+| `payments/callback.py` | Daraja callback receivers — log to Mpesa Callback Log, then settle |
 | `payments/payment_gateways/doctype/mpesa_settings/mpesa_custom_fields.py` | `mpesa_receipt_number` field on POS Invoice |
-| `payments/utils/utils.py` | `create_payment_gateway`, `get_payment_gateway_controller`, `mpesa_receipt_number` field on Payment Request (after_migrate) |
+| `payments/utils/utils.py` | `create_payment_gateway`, `get_payment_gateway_controller`, `mpesa_receipt_number` field on Payment Request, `seed_mpesa_paybills` (after_migrate) |
 | `erpnext/.../pos_invoice/pos_invoice.py:843,880,907` | Payment Request creation from POS |
 | `erpnext/.../payment_request/payment_request.py:370,524` | Submit → `request_phone_payment` |
 | `erpnext/accounts/utils.py` `create_payment_gateway_account` | Hook target that creates the gateway account (company-scoped since PR #319) |
