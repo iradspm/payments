@@ -215,6 +215,20 @@ curl -X POST http://localhost:8001/api/method/payments.api.initiate_payment \
   }'
 ```
 
+A company that runs **both** a till and a paybill gateway can select by mode
+instead of naming the gateway:
+
+```bash
+curl -X POST http://localhost:8001/api/method/payments.api.initiate_payment \
+  -H "Authorization: token <api_key>:<api_secret>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "reference_name": "ACC-SINV-2026-00002",
+    "phone_number": "0712345678",
+    "payment_mode": "Paybill"
+  }'
+```
+
 ```json
 {
   "reference_name": "ACC-SINV-2026-00002",
@@ -228,6 +242,7 @@ curl -X POST http://localhost:8001/api/method/payments.api.initiate_payment \
 | `phone_number` | yes | Customer mobile, **local format** (`07XXXXXXXX` or `7XXXXXXXX`). |
 | `amount` | no | Defaults to the reference document's **outstanding amount**. An explicit amount is capped at the outstanding — a partially paid document is never billed its full grand total again. Must be > 0. |
 | `gateway` | no | Only needed when a company has several Phone gateways configured — pass the gateway name (the error message lists the options). It must belong to the reference document's company. |
+| `payment_mode` | no | `Till` or `Paybill` (case-insensitive) — selects the company's M-Pesa gateway saved for that mode, for companies that run both. Passing it together with a contradicting `gateway` is rejected; an unknown mode or a mode the company has no gateway for is a specific error. |
 | `cash_amount` | no | Cash portion of a split payment (§2a): booked as a submitted Payment Entry in the Cash mode of payment, and the STK prompt covers only the remainder. Capped at the outstanding. |
 | `retry` | no | `true` re-pushes a stuck prompt — see [Retrying failed payments](#retrying-failed-payments). |
 
@@ -513,9 +528,11 @@ create_invoice(company, item_code, customer?, amount?)
   → creates + submits a Sales Invoice for the company
   → returns the invoice name for initiate_payment
 
-initiate_payment(reference_name, phone_number, amount?, cash_amount?, retry?)
+initiate_payment(reference_name, phone_number, amount?, cash_amount?, retry?, payment_mode?)
   → auto-detect reference doctype, read company/customer/currency;
     cap the total at the document's outstanding amount
+  → payment_mode (Till/Paybill) → the company's M-Pesa gateway saved for
+    that mode; an explicit gateway still wins but must not contradict it
   → resolve the company's Phone-channel Payment Gateway Account
   → cash_amount > 0 → book a submitted Payment Entry (Cash mode) first
   → existing Requested request older than 120s + retry → cancel it, then

@@ -40,6 +40,40 @@ class MpesaSettings(Document):
 				title=_("Company Required"),
 			)
 
+		# the destination shortcode is mode-specific: a paybill gateway collects into the
+		# selected paybill, a till gateway into the till number - each mode must have its own
+		if not self.payment_mode:
+			self.payment_mode = "Till"
+		if self.payment_mode == "Paybill":
+			if not self.paybill_number:
+				frappe.throw(
+					_("Select a Paybill Number for a paybill-based M-Pesa gateway."),
+					title=_("Paybill Required"),
+				)
+			if not self.account_number:
+				frappe.throw(
+					_("Set the Account Number the paybill payments are booked against."),
+					title=_("Account Number Required"),
+				)
+			# the account number is sent to Daraja as-is, so it must fit its limit
+			if len(str(self.account_number).strip()) > 12:
+				frappe.throw(
+					_("Account Number must be 12 characters or fewer."),
+					title=_("Account Number Too Long"),
+				)
+		if self.payment_mode == "Till" and not self.till_number:
+			frappe.throw(
+				_("Set the Till Number for a till-based M-Pesa gateway."),
+				title=_("Till Required"),
+			)
+		# a live gateway authenticates every STK request and query with the shortcode the
+		# online passkey belongs to - without it Daraja rejects the push outright
+		if not self.sandbox and not self.business_shortcode:
+			frappe.throw(
+				_("Set the Business Shortcode for a live M-Pesa gateway - it authenticates the STK request."),
+				title=_("Business Shortcode Required"),
+			)
+
 	def validate_transaction_currency(self, currency):
 		if currency not in self.supported_currencies:
 			frappe.throw(
@@ -172,10 +206,43 @@ def generate_stk_push(**kwargs):
 		)
 
 		env = "production" if not mpesa_settings.sandbox else "sandbox"
-		# for sandbox, business shortcode is same as till number
+
+		# the authenticating shortcode is always ours - the one the online passkey belongs to
+		# (for sandbox the till number stands in for it)
 		business_shortcode = (
 			mpesa_settings.business_shortcode if env == "production" else mpesa_settings.till_number
 		)
+		if not business_shortcode:
+			# a legacy doc saved before the field was enforced would otherwise reach Daraja
+			# as an empty shortcode and come back as an opaque "Invalid BusinessShortCode"
+			frappe.throw(
+				_(
+					"The authenticating shortcode is not set on this gateway. Set the {0} for {1}."
+				).format(
+					"Business Shortcode" if env == "production" else "Till Number",
+					frappe.bold(mpesa_settings.name),
+				),
+				title=_("Shortcode Not Configured"),
+			)
+		account_reference = None
+
+		# Paybill mode pushes a CustomerPayBillOnline prompt into a third-party paybill: the
+		# paybill is the destination (PartyB) and the account number the payment is booked
+		# against is a configured scheme. Till mode keeps the historical Buy-Goods behaviour.
+		if mpesa_settings.payment_mode == "Paybill":
+			if not mpesa_settings.paybill_number:
+				frappe.throw(
+					_("Select a Paybill Number before collecting paybill payments."),
+					title=_("Paybill Not Configured"),
+				)
+			reference_code = mpesa_settings.paybill_number
+			# Daraja books the payment against this account number - the paybill owner
+			# recognizes it, so it goes out exactly as configured
+			account_reference = str(mpesa_settings.account_number).strip()
+			transaction_type = "CustomerPayBillOnline"
+		else:
+			reference_code = mpesa_settings.till_number
+			transaction_type = None  # connector falls back to the sandbox/live split
 
 		connector = MpesaConnector(
 			env=env,
@@ -190,10 +257,15 @@ def generate_stk_push(**kwargs):
 			amount=args.request_amount,
 			passcode=mpesa_settings.get_password("online_passkey"),
 			callback_url=callback_url,
-			reference_code=mpesa_settings.till_number,
+			reference_code=reference_code,
 			phone_number=mobile_number,
 			description="POS Payment",
+			transaction_type=transaction_type,
+			account_reference=account_reference,
 		)
+	except frappe.ValidationError:
+		# configuration errors carry their own specific message - never genericise them
+		raise
 	except Exception:
 		frappe.log_error("Mpesa Express Transaction Error")
 		frappe.throw(
@@ -205,6 +277,8 @@ def generate_stk_push(**kwargs):
 def sanitize_mobile_number(number):
 	"""Add country code and strip leading zeroes from the phone number."""
 	return "254" + str(number).lstrip("0")
+
+
 
 
 @frappe.whitelist(allow_guest=True)
@@ -349,7 +423,8 @@ def query_stk_push_status(payment_gateway, checkout_request_id):
 		mpesa_settings = frappe.get_doc("Mpesa Settings", payment_gateway[6:])
 
 		env = "production" if not mpesa_settings.sandbox else "sandbox"
-		# for sandbox, business shortcode is same as till number
+		# the query authenticates with the same shortcode that initiated the push - always
+		# ours (the passkey's shortcode), never the third-party paybill destination
 		business_shortcode = (
 			mpesa_settings.business_shortcode if env == "production" else mpesa_settings.till_number
 		)
